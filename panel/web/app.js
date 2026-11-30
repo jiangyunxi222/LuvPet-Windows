@@ -992,10 +992,10 @@ function synchronizeMotionFades(model, metadata = {}) {
       const definitions = metadata.FileReferences?.Motions || metadata.motions;
       const definition = definitions?.[group]?.[index];
       if (!definition) return;
-      motion.setFadeIn?.(definition.fade_in);
-      motion.setFadeOut?.(definition.fade_out);
-      motion.setFadeInTime?.(definition.FadeInTime);
-      motion.setFadeOutTime?.(definition.FadeOutTime);
+      if (Number.isFinite(definition.fade_in)) motion.setFadeIn?.(definition.fade_in);
+      if (Number.isFinite(definition.fade_out)) motion.setFadeOut?.(definition.fade_out);
+      if (Number.isFinite(definition.FadeInTime)) motion.setFadeInTime?.(definition.FadeInTime);
+      if (Number.isFinite(definition.FadeOutTime)) motion.setFadeOutTime?.(definition.FadeOutTime);
       return;
     }
     motion.setFadeIn?.(0);
