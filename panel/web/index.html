@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light">
   <script>
     const mode = new URLSearchParams(location.search);
+    if (window.parent !== window && mode.get("slot") === "1") document.documentElement.dataset.modelSlot = "";
     if (mode.get("wallpaper") === "1") document.documentElement.setAttribute("data-wallpaper", "");
     if (window.desktopPet && mode.get("pet") === "1") {
       document.documentElement.dataset.desktopPet = "";
@@ -14,7 +15,7 @@
       document.documentElement.dataset.starting = "";
     }
   </script>
-  <title>LovePet · 角色控制台</title>
+  <title>LuvPet · 角色控制台</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="preload" href="fonts/rounded.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/sans-regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -25,64 +26,84 @@
   <script defer src="vendor/index.min.js"></script>
   <script defer src="performance.js?v=3"></script>
   <script defer src="theme.js"></script>
+  <script defer src="role-touch.js"></script>
   <script defer src="viewer-interaction.js"></script>
+  <script defer src="viewer-menu.js"></script>
+  <script defer src="viewer-parameters.js"></script>
+  <script defer src="viewer-runtime.js"></script>
+  <script defer src="spine-workshop.js"></script>
+  <script defer src="viewer-player.js"></script>
   <script defer src="rotation-gestures.js"></script>
   <script defer src="app.js?v=desktop-scene-2"></script>
+  <script defer src="exapi.js"></script>
+  <script defer src="model-slots.js"></script>
+  <script defer src="panorama.js"></script>
+  <script defer src="scene-widgets.js"></script>
   <script defer src="scene.js?v=2"></script>
   <script defer src="library.js"></script>
+  <script defer src="workshop.js"></script>
 </head>
 <body>
-  <div id="startup-cover" aria-hidden="true"><img src="favicon.svg" alt=""><span>LovePet</span></div>
+  <div id="startup-cover" aria-hidden="true"><img src="favicon.svg" alt=""><span>LuvPet</span></div>
   <main class="workspace">
     <header class="topbar">
-      <a class="brand" href="/" aria-label="角色菜单首页"><img class="brand-mark" src="favicon.svg" alt=""><span>LovePet</span></a>
+      <a class="brand" href="/" aria-label="角色菜单首页"><img class="brand-mark" src="favicon.svg" alt=""><span>LuvPet</span></a>
       <div class="breadcrumb"><span id="game-name">OurNotes</span><span class="slash">/</span><span id="band-name">MyGO!!!!!</span></div>
       <button id="exit-preview" class="subtle-button" hidden>退出控制台</button>
-      <input id="role-zip" type="file" accept=".zip,application/zip" hidden>
       <div class="desktop-controls">
-        <button id="import-role" class="connection" hidden>更换模型</button>
-        <button id="performance-toggle" class="connection" aria-pressed="false" hidden>演出</button>
-        <button id="pet-visibility" class="connection" aria-pressed="false" hidden>桌宠</button>
-        <button id="apply-wallpaper" class="connection" aria-pressed="false" hidden>壁纸</button>
-        <button id="immersive-preview" class="connection" hidden>纯享</button>
-        <button id="open-settings" class="connection" aria-haspopup="dialog" hidden>设置</button>
+        <div class="desktop-control-group" role="group" aria-label="面板入口">
+          <button id="import-role" class="connection" data-trigger="open" data-icon="models" aria-haspopup="dialog" hidden>更换模型</button>
+          <button id="open-model-slots" class="connection" data-trigger="open" data-icon="layers" aria-haspopup="dialog" hidden>模型槽</button>
+          <button id="open-settings" class="connection" data-trigger="open" data-icon="settings" aria-haspopup="dialog" hidden>设置</button>
+        </div>
+        <div class="desktop-control-group desktop-mode-controls" role="group" aria-label="运行模式">
+          <button id="performance-toggle" class="connection" data-trigger="toggle" data-icon="perform" aria-pressed="false" hidden>演出</button>
+          <button id="pet-visibility" class="connection" data-trigger="toggle" data-icon="pet" aria-pressed="false" hidden>桌宠</button>
+          <button id="apply-wallpaper" class="connection" data-trigger="toggle" data-icon="wallpaper" aria-pressed="false" hidden>壁纸</button>
+          <button id="immersive-preview" class="connection" data-trigger="toggle" data-icon="view" aria-pressed="false" hidden><span class="control-label">纯享</span></button>
+        </div>
       </div>
     </header>
-    <section id="role-welcome" class="role-welcome" hidden><h1>导入角色包</h1><p id="import-formats">选择 Garupa 或 OurNotes 的单角色 ZIP。</p><button id="import-first-role" class="primary-button">选择 ZIP</button></section>
+    <section id="role-welcome" class="role-welcome" hidden><h1>导入角色包</h1><p id="import-formats">选择 WPK、LPK 或 Live2D 模型 JSON。</p><div class="library-actions"><button id="import-first-role" class="primary-button">选择文件</button><button id="workshop-first-role" class="subtle-button" hidden>创意工坊</button></div></section>
     <p id="role-import-status" class="role-import-status" role="status" hidden></p>
     <div class="content">
       <div class="studio-layout">
         <section class="stage" id="stage" aria-label="Live2D 角色预览">
-          <div id="scene-layers" aria-hidden="true"></div>
+          <div id="scene-layers"></div>
           <div class="stage-orbit orbit-one"></div><div class="stage-orbit orbit-two"></div><span class="stage-spark spark-one">✧</span><span class="stage-spark spark-two">✦</span>
           <span class="stage-label" id="model-loading" role="status">加载中</span>
           <div id="canvas-host"></div>
-          <div class="stage-error" id="stage-error" hidden><span>◇</span><p>预览加载失败</p><button id="reload-preview">重新加载</button></div>
+          <div id="model-slots-layer"></div>
+          <div class="stage-error" id="stage-error" hidden><span data-icon="file"></span><p>预览加载失败</p><button id="reload-preview">重新加载</button></div>
           <div class="subtitle" id="subtitle" hidden><p id="subtitle-text"></p></div>
           <div class="stage-floor"></div>
+          <details id="spine-appearance" class="spine-appearance" hidden>
+            <summary>插槽调整</summary>
+            <div data-spine-appearance></div>
+          </details>
         </section>
         <section class="control-panel" aria-label="角色操作">
           <div class="tabs" role="tablist" aria-label="内容类型">
-            <button class="selected" id="tab-action" role="tab" aria-selected="true" data-tab="action">动作</button><button id="tab-expression" role="tab" aria-selected="false" data-tab="expression">表情</button><button id="tab-costume" role="tab" aria-selected="false" data-tab="costume">衣装</button><button id="tab-voice" role="tab" aria-selected="false" data-tab="voice">语音</button><button id="tab-favorites" role="tab" aria-selected="false" data-tab="favorites"><span>♥</span> 收藏</button>
+            <button class="selected" id="tab-action" role="tab" aria-selected="true" data-tab="action">动作</button><button id="tab-expression" role="tab" aria-selected="false" data-tab="expression">表情</button><button id="tab-costume" role="tab" aria-selected="false" data-tab="costume">衣装</button><button id="tab-voice" role="tab" aria-selected="false" data-tab="voice">语音</button><button id="tab-favorites" role="tab" aria-selected="false" data-tab="favorites" data-icon="heart">收藏</button>
             <span id="tab-indicator" class="tab-indicator" aria-hidden="true"></span>
           </div>
-          <div class="list-toolbar"><label class="search item-search"><span aria-hidden="true">⌕</span><input id="item-search" placeholder="搜索动作" aria-label="搜索当前列表"></label><button id="favorites-filter" class="heart-filter" aria-label="只看收藏" aria-pressed="false"><span aria-hidden="true">♡</span></button><button id="clear-expression" class="subtle-button clear-expression-button" title="清除表情" aria-label="清除表情" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 3 7 7-10 10H7l-4-4Z"/><path d="m8 10 7 6m-4 4h10"/></svg></button></div>
+          <div class="list-toolbar"><label class="search item-search" data-icon="search"><input id="item-search" placeholder="搜索动作" aria-label="搜索当前列表"></label><button id="favorites-filter" class="heart-filter" data-trigger="toggle" data-icon="heart" aria-label="只看收藏" aria-pressed="false"></button><button id="clear-expression" class="subtle-button clear-expression-button" data-trigger="action" data-icon="clear" title="清除表情" aria-label="清除表情" hidden></button></div>
           <div id="favorite-categories" class="filter-chips" hidden><button class="selected" data-filter="all">全部</button><button data-filter="action">动作</button><button data-filter="expression">表情</button><button data-filter="costume">衣装</button><button data-filter="voice">语音</button></div>
           <div id="items" class="items action-grid" role="tabpanel" aria-labelledby="tab-action"></div>
-          <div id="empty" class="empty-state" hidden><span id="empty-icon">♡</span><h3 id="empty-title">暂无收藏</h3><button id="empty-reset" class="subtle-button" hidden>清除筛选</button></div>
+          <div id="empty" class="empty-state" hidden><span id="empty-icon" data-icon="heart"></span><h3 id="empty-title">暂无收藏</h3><button id="empty-reset" class="subtle-button" hidden>清除筛选</button></div>
           <div class="playback-bar" id="playback-bar"><div class="loop-options">
             <div class="order-setting"><span>播放顺序</span><div class="order-buttons" id="loop-order" role="group" aria-label="播放顺序"><button data-order="random" aria-pressed="true" class="selected">随机播放</button><button data-order="sequence" aria-pressed="false">按列表顺序</button></div></div>
             <label><span id="interval-label">结束后等待</span><span class="interval-input"><input id="loop-interval" type="number" min="0" max="3600" step="0.5" value="12" aria-label="循环间隔秒数"><span>秒</span></span></label>
 
-          </div><div class="play-buttons"><button id="loop" class="primary-button"><span>↻</span><span id="loop-label">循环播放</span></button></div></div>
+          </div><div class="play-buttons"><button id="loop" class="primary-button" data-trigger="toggle" data-icon="repeat" aria-pressed="false"><span id="loop-label">循环播放</span></button></div></div>
         </section>
       </div>
-      <footer class="bottom-bar"><div class="now-playing"><span class="equalizer" id="equalizer"><i></i><i></i><i></i><i></i></span><div><strong id="playing-title">待机</strong><span id="playing-detail"></span></div></div><div class="quick-settings"><button id="stop-all" class="stop-button"><span>↺</span>恢复待机</button></div></footer>
+      <footer class="bottom-bar"><div class="now-playing"><span class="equalizer" id="equalizer"><i></i><i></i><i></i><i></i></span><div><strong id="playing-title">待机</strong><span id="playing-detail"></span></div></div><div class="quick-settings"><button id="stop-all" class="stop-button" data-trigger="action" data-icon="reset">恢复待机</button></div></footer>
     </div>
   </main>
   <dialog id="performance-settings" class="voice-dialog" aria-labelledby="performance-title">
     <form>
-      <div class="dialog-heading"><h2 id="performance-title">演出设置</h2><button type="button" class="dialog-close" data-close-performance aria-label="关闭演出设置">×</button></div>
+      <div class="dialog-heading"><h2 id="performance-title">演出设置</h2><button type="button" class="dialog-close" data-close-performance aria-label="关闭演出设置" data-trigger="action" data-icon="close"></button></div>
       <fieldset class="performance-fields">
         <label class="setting-switch">
           <input name="enabled" type="checkbox" role="switch">
@@ -92,7 +113,7 @@
         <div class="performance-field"><label for="performance-costume">衣装</label><select name="costume" hidden></select><button id="performance-costume" type="button" class="performance-choice" data-performance-choose="costume" data-label="衣装" aria-haspopup="dialog" aria-controls="performance-options"><span></span></button></div>
         <div class="performance-field">
           <label for="performance-preset">演出组</label><select name="preset" hidden></select>
-          <div class="performance-picker"><button id="performance-preset" type="button" class="performance-choice" data-performance-choose="preset" data-label="演出组" aria-haspopup="dialog" aria-controls="performance-options"><span></span></button><button type="button" class="performance-add" data-add-performance aria-label="新增演出" title="新增演出">+</button></div>
+          <div class="performance-picker"><button id="performance-preset" type="button" class="performance-choice" data-performance-choose="preset" data-label="演出组" aria-haspopup="dialog" aria-controls="performance-options"><span></span></button><button type="button" class="performance-add" data-add-performance aria-label="新增演出" title="新增演出" data-trigger="action" data-icon="add"></button></div>
         </div>
         <label class="performance-field">演出名称<input type="text" name="presetName" maxlength="60" required></label>
         <div class="performance-field"><label for="performance-action">动作</label><select name="action" hidden></select><button id="performance-action" type="button" class="performance-choice" data-performance-choose="action" data-label="动作" aria-haspopup="dialog" aria-controls="performance-options"><span></span></button></div>
@@ -110,7 +131,7 @@
   <dialog id="performance-options" class="voice-dialog" aria-labelledby="performance-options-title">
     <div class="dialog-heading">
       <h2 id="performance-options-title"></h2>
-      <button type="button" class="dialog-close" data-close-options aria-label="关闭选择" autofocus>×</button>
+      <button type="button" class="dialog-close" data-close-options aria-label="关闭选择" autofocus data-trigger="action" data-icon="close"></button>
     </div>
     <div class="performance-option-body">
       <input type="search" data-option-search placeholder="搜索选项" aria-label="搜索选项" hidden>
@@ -119,32 +140,62 @@
     </div>
   </dialog>
   <dialog id="settings" class="voice-dialog" aria-labelledby="settings-title">
-    <div class="dialog-heading"><h2 id="settings-title">设置</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button></div>
+    <div class="dialog-heading"><h2 id="settings-title">设置</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭" data-trigger="action" data-icon="close"></button></div>
     <div class="desktop-settings">
-      <button id="edit-scene" class="scene-entry"><span>壁纸设置</span><small>背景 · 角色 · 特效</small><span aria-hidden="true">›</span></button>
-      <button id="open-performance" class="scene-entry" type="button" aria-haspopup="dialog" hidden><span>演出设置</span><small>衣装 · 动作 · 表情 · 语音</small><span aria-hidden="true">›</span></button>
-      <button id="open-theme" class="scene-entry" type="button" aria-haspopup="dialog" aria-controls="theme-settings"><span>主题配色</span><small id="theme-current"></small><span aria-hidden="true">›</span></button>
+      <label class="desktop-exapi"><input id="exapi-enabled" type="checkbox"><span>ExAPI 本机控制</span></label>
+      <p id="exapi-status" role="status" hidden></p>
+      <button id="open-workshop-export" class="scene-entry" type="button" hidden><span>导出角色包</span><span data-icon="next"></span></button>
+      <button id="edit-scene" class="scene-entry"><span>壁纸设置</span><small>背景 · 角色 · 特效</small><span data-icon="next"></span></button>
+      <button id="open-performance" class="scene-entry" type="button" aria-haspopup="dialog" hidden><span>演出设置</span><small>衣装 · 动作 · 表情 · 语音</small><span data-icon="next"></span></button>
+      <button id="open-theme" class="scene-entry" type="button" aria-haspopup="dialog" aria-controls="theme-settings"><span>主题配色</span><small id="theme-current"></small><span data-icon="next"></span></button>
       <label class="setting-switch"><input id="captions-toggle" type="checkbox" checked><span class="switch-track"></span><span>显示字幕</span></label>
+      <label class="pet-placement">生日设置 <input id="workshop-birthday" type="text" maxlength="5" placeholder="月-日" autocomplete="off"></label>
       <label class="setting-switch"><input id="body-toggle" type="checkbox"><span class="switch-track"></span><span>互动收藏</span></label>
       <label class="setting-switch"><input id="touch-menu" type="checkbox" role="switch" checked><span class="switch-track"></span><span>触控菜单</span></label>
       <label class="setting-switch"><input id="click-through-toggle" type="checkbox" checked><span class="switch-track"></span><span>桌宠透明区域允许点击穿过</span></label>
-      <label class="pet-placement">桌宠位置 <select id="pet-placement"><option value="top">浮于应用上层</option><option value="home">仅在桌面显示</option><option value="bottom">浮于最下层</option></select></label>
+      <label class="pet-placement">桌宠位置 <select id="pet-placement"><option value="top">浮于应用上层</option><option value="home">仅在桌面显示</option><option value="bottom">浮于最下层</option><option value="window">附加到窗口</option></select></label>
+      <label id="pet-window-picker" class="pet-placement" hidden>目标窗口 <select id="pet-attach-window" aria-label="目标窗口"></select></label>
+      <label class="setting-switch"><input id="quick-button-toggle" type="checkbox"><span class="switch-track"></span><span>悬浮快捷按钮</span></label>
     </div>
   </dialog>
   <dialog id="app-library" class="voice-dialog" aria-labelledby="app-library-title">
-    <div class="dialog-heading"><h2 id="app-library-title">更换模型</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button></div>
-    <div class="library-body"><p id="app-library-message" role="status" hidden></p><ul id="app-library-items"></ul><button id="app-library-add" class="primary-button">导入新模型</button></div>
+    <div class="dialog-heading"><h2 id="app-library-title">更换模型</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭" data-trigger="action" data-icon="close"></button></div>
+    <div class="library-body"><p id="app-library-message" role="status" hidden></p><ul id="app-library-items"></ul><div class="library-actions"><button id="app-library-add" class="primary-button">导入新模型</button><button id="app-library-workshop" class="subtle-button" hidden>创意工坊</button></div></div>
+  </dialog>
+  <dialog id="workshop-library" class="voice-dialog" aria-labelledby="workshop-library-title">
+    <div class="dialog-heading"><h2 id="workshop-library-title">创意工坊</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭" data-trigger="action" data-icon="close"></button></div>
+    <div class="library-body">
+      <div class="workshop-toolbar">
+        <label class="search"><input id="workshop-search" type="search" placeholder="搜索角色或乐队" aria-label="搜索角色或乐队"></label>
+        <select id="workshop-source" aria-label="工坊角色库"><option value="">全部</option></select>
+        <button id="workshop-refresh" type="button" class="subtle-button">刷新</button>
+      </div>
+      <p id="workshop-status" role="status" hidden></p>
+      <ul id="workshop-models"></ul>
+    </div>
+  </dialog>
+  <dialog id="model-slots-dialog" class="voice-dialog" aria-labelledby="model-slots-title">
+    <div class="dialog-heading"><h2 id="model-slots-title">模型槽</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭" data-trigger="action" data-icon="close"></button></div>
+    <label>槽位 <select id="model-slot-picker" aria-label="槽位"></select></label>
+    <label>角色 <select id="model-slot-model" aria-label="角色"></select></label>
+    <fieldset id="model-slot-placement" hidden>
+      <legend>摆位</legend>
+      <label>左右<input data-slot-position="x" type="range" min="-.95" max=".95" step=".01"></label>
+      <label>上下<input data-slot-position="y" type="range" min="-.95" max=".95" step=".01"></label>
+      <label>大小<input data-slot-position="scale" type="range" min=".1" max="4" step=".01"></label>
+      <label>旋转<input data-slot-position="rotation" type="range" min="-180" max="180" step="1"></label>
+    </fieldset>
   </dialog>
   <dialog id="scene-name" class="voice-dialog" aria-labelledby="scene-name-title">
-    <form id="scene-name-form"><div class="dialog-heading"><h2 id="scene-name-title">保存壁纸配置</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button></div>
+    <form id="scene-name-form"><div class="dialog-heading"><h2 id="scene-name-title">保存壁纸配置</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭" data-trigger="action" data-icon="close"></button></div>
       <label>名称<input name="name" maxlength="80" required autofocus></label><div class="dialog-actions"><button type="submit" class="primary-button">保存</button></div>
     </form>
   </dialog>
   <section id="scene-editor" aria-label="壁纸图层编辑" hidden>
     <header class="scene-toolbar">
-      <button id="scene-back">‹ 返回</button>
+      <button id="scene-back" data-trigger="action">返回</button>
       <h2>壁纸设置</h2>
-      <button id="scene-preview" aria-pressed="false">预览</button>
+      <button id="scene-preview" data-trigger="toggle" data-icon="eye" aria-pressed="false"><span class="control-label">预览</span></button>
     </header>
     <div class="scene-sheet">
       <div class="scene-scroll">
@@ -153,11 +204,21 @@
       <div class="scene-add">
         <button id="scene-add-image">添加图片</button>
         <button id="scene-add-video">添加视频</button>
-        <button id="scene-add-effect">＋ 特效</button>
+        <button id="scene-add-panorama">添加全景</button>
+        <button id="scene-add-web">网页背景</button>
+        <button id="scene-add-widget">桌面小部件</button>
+        <button id="scene-add-effect" data-trigger="open" data-icon="add">特效</button>
       </div>
       <div id="scene-choices" hidden><p id="scene-choices-title"></p><div id="scene-choice-grid"></div></div>
       <input id="scene-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
-      <input id="scene-video-file" type="file" accept="video/mp4" hidden>
+      <input id="scene-video-file" type="file" accept=".mp4,.webm,.mov,.mkv,.avi,.wmv" hidden>
+      <input id="scene-panorama-file" type="file" accept="image/png,image/jpeg,image/webp,.mp4,.webm,.mov,.mkv,.avi,.wmv" hidden>
+      <input id="scene-web-file" type="file" accept=".html,.htm,.xhtml" hidden>
+      <input id="scene-music-file" type="file" accept=".mp3,.ogg,.wav" hidden>
+      </details>
+      <details id="scene-display-section" class="scene-section" hidden>
+        <summary>显示器</summary>
+        <select id="scene-display" aria-label="壁纸显示器"><option value="primary">跟随主显示器</option></select>
       </details>
       <details id="scene-stack-section" class="scene-section" open>
       <summary>图层排序</summary>
@@ -168,6 +229,7 @@
       <summary>图层调整</summary>
       <fieldset id="scene-adjust">
         <legend id="scene-selected">角色</legend>
+        <label id="scene-widget-text-row" hidden>便签内容<input id="scene-widget-text" maxlength="180"></label>
         <p id="scene-base-note" hidden>原来的角色背景固定保留在底层。添加图片或视频即可覆盖，删除后自动恢复。</p>
         <label id="scene-opacity-row">透明度<input id="scene-opacity" type="range" min="0" max="100"><output id="scene-opacity-value"></output></label>
         <label id="scene-scale-row">大小<input id="scene-scale" type="range" min="30" max="300"><output id="scene-scale-value"></output></label>
@@ -190,11 +252,13 @@
       <button id="scene-apply" class="primary-button">应用壁纸</button>
     </div>
   </section>
-  <button id="pet-menu-button" aria-label="桌宠菜单" hidden>⋯</button>
+  <button id="pet-menu-button" aria-label="桌宠菜单" data-trigger="open" data-icon="more" hidden></button>
+  <div id="viewer-menu" aria-label="模型原生菜单" hidden></div>
+  <aside id="exapi-bubble" aria-label="角色消息" hidden></aside>
   <div id="pet-menu" aria-label="角色菜单" hidden>
-    <button data-menu="panel">打开面板</button>
-    <button data-menu="action">循环动作</button><button data-menu="expression">循环表情</button><button data-menu="voice">循环语音</button><button data-menu="costume">循环换装</button>
-    <button data-menu="reset">恢复待机</button><button data-menu="stop">退出桌宠</button><button data-menu="close">关闭菜单</button>
+    <button data-menu="panel" data-trigger="open" data-icon="models"><span class="control-label">打开面板</span></button>
+    <button data-menu="action" data-trigger="toggle" data-icon="repeat" aria-pressed="false"><span class="control-label">循环动作</span></button><button data-menu="expression" data-trigger="toggle" data-icon="repeat" aria-pressed="false"><span class="control-label">循环表情</span></button><button data-menu="voice" data-trigger="toggle" data-icon="repeat" aria-pressed="false"><span class="control-label">循环语音</span></button><button data-menu="costume" data-trigger="toggle" data-icon="repeat" aria-pressed="false"><span class="control-label">循环换装</span></button>
+    <button data-menu="reset" data-trigger="action" data-icon="reset"><span class="control-label">恢复待机</span></button><button data-menu="stop" data-trigger="action" data-icon="close"><span class="control-label">退出桌宠</span></button><button data-menu="close" data-trigger="action" data-icon="close"><span class="control-label">关闭菜单</span></button>
   </div>
   <dialog id="wallpaper-result" class="voice-dialog" aria-labelledby="wallpaper-result-title">
     <form method="dialog">
@@ -204,8 +268,16 @@
     </form>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <dialog id="workshop-export" class="voice-dialog" aria-labelledby="workshop-export-title">
+    <div class="dialog-heading"><h2 id="workshop-export-title">导出角色包</h2><button class="dialog-close" type="button" data-close-dialog aria-label="关闭" data-trigger="action" data-icon="close"></button></div>
+    <div class="desktop-settings">
+      <button id="export-workshop-config" class="scene-entry" type="button"><span>带 LuvPet 配置</span><span data-icon="next"></span></button>
+      <button id="export-workshop-base" class="scene-entry" type="button"><span>通用底包</span><span data-icon="next"></span></button>
+      <p id="workshop-export-status" role="status" hidden></p>
+    </div>
+  </dialog>
   <dialog id="theme-settings" class="voice-dialog" aria-labelledby="theme-title">
-    <div class="dialog-heading theme-heading"><h2 id="theme-title">主题配色</h2><button id="theme-close" class="dialog-close" type="button" aria-label="关闭主题配色" autofocus>×</button></div>
+    <div class="dialog-heading theme-heading"><h2 id="theme-title">主题配色</h2><button id="theme-close" class="dialog-close" type="button" aria-label="关闭主题配色" autofocus data-trigger="action" data-icon="close"></button></div>
     <div id="theme-grid"></div>
   </dialog>
 </body>

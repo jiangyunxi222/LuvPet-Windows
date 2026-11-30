@@ -140,4 +140,15 @@ function bindRotationGestures(host, { target, readAngle, rotate, reset, start, f
     event.stopImmediatePropagation();
     reset(layer);
   }, true);
+  return () => {
+    if (chord?.frame) cancelAnimationFrame(chord.frame);
+    const active = chord || pinchGesture;
+    chord = pinchGesture = lastTap = null;
+    for (const id of [...fingers.keys()]) {
+      fingers.delete(id);
+      if (host.hasPointerCapture(id)) host.releasePointerCapture(id);
+    }
+    suppressClick = false;
+    if (active) finish?.(false);
+  };
 }

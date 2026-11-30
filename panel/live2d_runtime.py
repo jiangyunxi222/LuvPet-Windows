@@ -70,17 +70,17 @@ def valid_runtime(folder, name):
     return digest == RUNTIMES[name] or (name == CUBISM_CORE and digest == CORE_DOWNLOAD_SHA256)
 
 
-def require_runtime(folder, *, modern):
-    if not modern and not valid_runtime(folder, LEGACY_CORE):
-        raise ValueError("这个模型使用经典 Cubism 2。请先导入一次完整的 BandoriLove 发行包以载入运行库。")
-    if valid_runtime(folder, CUBISM_CORE):
+def require_runtime(folder, bundled, *, modern):
+    if not modern and not any(valid_runtime(directory, LEGACY_CORE) for directory in (bundled, folder)):
+        raise ValueError("缺少 Cubism 2 运行库，请安装完整的 LuvPet。")
+    if any(valid_runtime(directory, CUBISM_CORE) for directory in (bundled, folder)):
         return
     try:
-        request = Request(CORE_URL, headers={"User-Agent": "BandoriLovePet", "Accept": "*/*"})
+        request = Request(CORE_URL, headers={"User-Agent": "LuvPet", "Accept": "*/*"})
         with urlopen(request, timeout=8) as response:
             data = response.read(RUNTIME_LIMIT + 1)
     except OSError as error:
-        raise ValueError("无法下载 Live2D 官方运行库。请联网重试，或先导入一个完整的 BandoriLove 发行包。") from error
+        raise ValueError("无法下载 Live2D 官方运行库。请联网重试，或先导入一个完整的 角色发行包。") from error
     if hashlib.sha256(data).hexdigest() != CORE_DOWNLOAD_SHA256:
-        raise ValueError("Live2D 官方运行库版本已变化。可以先导入一个完整的 BandoriLove 发行包。")
+        raise ValueError("Live2D 官方运行库版本已变化。可以先导入一个完整的 角色发行包。")
     save_runtime(folder, CUBISM_CORE, data)

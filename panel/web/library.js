@@ -6,6 +6,7 @@
   const list = $("#app-library-items");
   const status = $("#app-library-message");
   const add = $("#app-library-add");
+  const workshop = $("#app-library-workshop");
   let mode;
 
   function report(text) {
@@ -18,13 +19,14 @@
     const scenes = next === "scenes";
     $("#app-library-title").textContent = scenes ? "已保存的壁纸" : "更换模型";
     add.hidden = scenes;
+    workshop.hidden = scenes || !window.desktopPet?.workshopCatalog;
     list.replaceChildren();
     report("");
     if (!dialog.open) dialog.showModal();
     try {
       const records = await api(next);
       if (next !== mode) return;
-      if (!records.length) report(scenes ? "暂无已保存的壁纸。" : "暂无已导入的模型。ZIP 仅支持 BandoriLove 单角色发行包。");
+      if (!records.length) report(scenes ? "暂无已保存的壁纸。" : "暂无已导入的模型。");
       for (const record of records) {
         const row = document.createElement("li");
         if (scenes || record.preview) {
@@ -95,6 +97,7 @@
       await render("models");
     } catch (error) { toast(error.message); }
   };
+  window.openModelRecords = () => render("models");
   add.onclick = () => {
     dialog.close();
     loadRolePackage("正在加载模型…", () => window.desktopPet.pickRole());

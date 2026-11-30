@@ -1,10 +1,10 @@
 "use strict";
 
 (() => {
-  if (view.petWindow) return;
+  if (view.petWindow || view.modelSlot) return;
   const { wallpaper } = view;
   const materialPlacement = { scale: 1, x: 0, y: 0, rotation: 0 };
-  const characterPlacement = { ...materialPlacement, scale: .82, y: -.04 };
+  const characterPlacement = { ...materialPlacement, scale: .82, y: -.04, useModelPlacement: true };
   const base = () => ({ id: "background", kind: "background", name: "默认背景", color: "default", opacity: 1, visible: true, ...materialPlacement });
   const isBase = layer => layer.id === "background";
   const defaults = () => [
@@ -28,13 +28,18 @@
     stage: ["舞台", "radial-gradient(ellipse at 65% 18%,#bd54a9,transparent 48%),linear-gradient(160deg,#231e49,#583b81 63%,#384a82)"],
   };
   const effectNames = { stars: "星光", meteors: "流星", constellation: "星座", petals: "落樱", snow: "落雪", rain: "细雨", fireflies: "萤火", butterflies: "蝴蝶", bubbles: "泡泡", confetti: "彩纸", bokeh: "柔光", notes: "音符" };
+  const filters = { mono: ["黑白", "grayscale(1)"], sepia: ["复古", "sepia(.8)"], blur: ["柔焦", "blur(5px)"],
+    contrast: ["高对比", "contrast(1.35)"], vivid: ["鲜明", "saturate(1.55)"], dusk: ["冷色", "hue-rotate(24deg) saturate(.85)"] };
+  effectNames.spectrum = "音频频谱";
   // Always restore the original, opaque bottom layer, including older saved scenes.
   function normalize(saved) {
     if (!Array.isArray(saved) || saved.length > 12 || saved.filter(layer => layer?.kind === "character").length !== 1) return defaults();
     const ids = new Set(["background"]);
     const content = saved.filter(layer => {
-      if (!layer || ids.has(layer.id) || !["character", "background", "image", "video", "effect"].includes(layer.kind)) return false;
+      if (!layer || ids.has(layer.id) || !["character", "background", "image", "video", "effect", "filter", "web", "widget"].includes(layer.kind)) return false;
       if (layer.kind === "effect" && !effectNames[layer.effect]) return false;
+      if (layer.kind === "filter" && !filters[layer.filter]) return false;
+      if (layer.kind === "widget" && !window.sceneWidgets.clocks[layer.widget]) return false;
       ids.add(layer.id); return true;
     });
     // Reserve room for the character if a scene from an older build omitted the base.
@@ -46,7 +51,7 @@
   let layers = defaults();
   let selected = "character", visible = !wallpaper, engine;
   let saveTimer, saving = Promise.resolve(), firstFrameSent = false;
-  const nodes = new Map(), effects = new Map();
+  const nodes = new Map(), effects = new Map(), panoramas = new Map(), widgets = new Map();
   const identifier = () => crypto.randomUUID();
   const host = $("#scene-layers");
   const loaded = api("scene").then(data => { layers = normalize(data); render(); });
@@ -79,10 +84,12 @@
     node.style.opacity = layer.visible ? layer.opacity : 0;
     if (layer.kind === "character") {
       node.style.pointerEvents = layer.visible && layer.opacity > 0 ? "auto" : "none";
+      $("#model-slots-layer").style.zIndex = index + 1;
       setSceneCharacterTransform(layer);
       return;
     }
-    node.style.transform = "translate(" + layer.x * 100 + "%," + layer.y * 100 + "%) rotate(" + layer.rotation + "deg) scale(" + layer.scale + ")";
+    node.style.transform = layer.panorama || layer.kind === "filter" ? "none" :
+      "translate(" + layer.x * 100 + "%," + layer.y * 100 + "%) rotate(" + layer.rotation + "deg) scale(" + layer.scale + ")";
   }
   function particleOptions(type) {
     const particles = {
@@ -161,6 +168,31 @@
     else effect.pause();
   }
   async function makeParticles(node, layer) {
+    if (layer.effect === "spectrum") {
+      const canvas = document.createElement("canvas");
+      node.append(canvas);
+      const context = canvas.getContext("2d");
+      let timer, bins = new Uint8Array(0);
+      const draw = () => {
+        const width = canvas.clientWidth, height = canvas.clientHeight;
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        context.clearRect(0, 0, width, height);
+        const input = window.sceneWidgets.analyser || analyser;
+        if (!input) return;
+        if (bins.length !== input.frequencyBinCount) bins = new Uint8Array(input.frequencyBinCount);
+        input.getByteFrequencyData(bins);
+        const count = Math.min(42, bins.length), bar = width / (count + 4);
+        context.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#a55375";
+        for (let index = 0; index < count; index++) {
+          const size = bins[index] * height / 900;
+          context.fillRect((index + 2) * bar, height * .94 - size, bar * .62, size);
+        }
+      };
+      const pause = () => { clearInterval(timer); timer = undefined; context.clearRect(0, 0, canvas.width, canvas.height); };
+      effects.set(layer.id, { play() { timer ??= setInterval(draw, 40); }, pause, destroy: pause });
+      return;
+    }
     try {
       // Lazy-load once; no CDN or network access is needed on the phone.
       engine ||= (async () => {
@@ -182,10 +214,12 @@
     } catch (error) { console.error("Particle layer failed", error); message("特效加载失败，请重新打开应用。"); }
   }
   function render() {
-    const alive = new Set(layers.map(layer => layer.id));
+    const alive = new Map(layers.map(layer => [layer.id, `${layer.kind}:${layer.media ?? ""}:${Boolean(layer.panorama)}:${layer.widget ?? ""}`]));
     for (const [id, node] of nodes) {
-      if (alive.has(id)) continue;
+      if (alive.get(id) === node.dataset.source) continue;
       if (node instanceof HTMLVideoElement) { node.pause(); node.removeAttribute("src"); node.load(); }
+      panoramas.get(id)?.dispose(); panoramas.delete(id);
+      widgets.get(id)?.dispose(); widgets.delete(id);
       effects.get(id)?.destroy(); effects.delete(id);
       node.remove(); nodes.delete(id);
     }
@@ -193,23 +227,34 @@
       if (layer.kind === "character") { applyNode(layer, $("#canvas-host"), index); return; }
       let node = nodes.get(layer.id);
       if (!node) {
-        node = document.createElement(layer.kind === "video" ? "video" : layer.kind === "image" ? "img" : "div");
+        const element = layer.panorama ? "div" : layer.kind === "video" ? "video" : layer.kind === "image" ? "img" : layer.kind === "web" ? "iframe" : "div";
+        node = document.createElement(element);
+        node.dataset.source = alive.get(layer.id);
         node.className = "scene-layer";
         nodes.set(layer.id, node);
         host.append(node);
         if (layer.kind === "effect") { node.id = "particles-" + layer.id; makeParticles(node, layer); }
-        if (layer.kind === "video") {
+        if (layer.kind === "widget") widgets.set(layer.id, window.sceneWidgets.create(node, layer));
+        if (layer.kind === "web") { node.sandbox = "allow-scripts"; node.title = "网页背景"; }
+        if (layer.panorama) {
+          const panorama = window.createPanoramaLayer(node, layer.kind === "video", () => message("全景素材加载失败"));
+          panorama.src = "/api/scene-media/" + encodeURIComponent(layer.media);
+          panoramas.set(layer.id, panorama);
+        } else if (layer.kind === "video") {
           node.muted = true; node.loop = true; node.playsInline = true;
         }
-        if (layer.media) {
+        if (layer.media && !layer.panorama && layer.kind !== "widget") {
           node.src = "/api/scene-media/" + encodeURIComponent(layer.media);
           node.addEventListener("error", () => message("壁纸素材已失效，请重新添加。"));
         }
       }
       if (layer.kind === "background") node.style.background = palettes[layer.color]?.[1] || palettes.default[1];
+      if (layer.kind === "filter") node.style.backdropFilter = filters[layer.filter][1];
       applyNode(layer, node, index);
+      panoramas.get(layer.id)?.update(layer, visible && layer.visible);
+      widgets.get(layer.id)?.update(layer, visible && layer.visible);
       if (layer.kind === "effect") syncEffect(layer);
-      if (layer.kind === "video") {
+      if (layer.kind === "video" && !layer.panorama) {
         if (visible && layer.visible) node.play().catch(() => {});
         else node.pause();
       }
@@ -233,37 +278,43 @@
     $("#scene-rotation-row").hidden = $("#scene-scale-row").hidden = $(".scene-position").hidden = layer.kind === "background";
     $("#scene-opacity-row").hidden = isBase(layer);
     $("#scene-base-note").hidden = !isBase(layer);
+    $("#scene-widget-text-row").hidden = layer.widget !== "reminder";
+    if (layer.widget === "reminder" && document.activeElement !== $("#scene-widget-text")) $("#scene-widget-text").value = layer.text ?? "";
   }
   function drawStack() {
     const fragment = document.createDocumentFragment();
     [...layers].reverse().forEach(layer => {
       const row = document.createElement("li");
       row.className = layer.id === selected ? "selected" : "";
-      const visibility = button(layer.visible ? "●" : "○", "layer-eye", () => {
+      const visibility = button("", "layer-eye", () => {
         layer.visible = !layer.visible; update();
       });
+      setControlIcon(visibility, layer.visible ? "eye" : "eye-off");
       visibility.setAttribute("aria-label", (layer.visible ? "隐藏" : "显示") + layer.name);
+      visibility.setAttribute("aria-pressed", String(layer.visible));
       visibility.disabled = isBase(layer);
       if (isBase(layer)) visibility.setAttribute("aria-label", "默认背景固定保留");
       const choose = button(layer.name, "layer-select", () => { selected = layer.id; $("#scene-adjust-section").open = true; drawStack(); });
       choose.setAttribute("aria-pressed", String(layer.id === selected));
       row.append(visibility, choose);
-      for (const [label, direction] of [["↑", 1], ["↓", -1]]) {
+      for (const [icon, direction] of [["up", 1], ["down", -1]]) {
         const index = layers.indexOf(layer);
-        const move = button(label, "layer-order", () => {
+        const move = button("", "layer-order", () => {
           [layers[index], layers[index + direction]] = [layers[index + direction], layers[index]];
           update();
         });
+        setControlIcon(move, icon);
         move.disabled = isBase(layer) || index + direction < 1 || index + direction >= layers.length;
         move.setAttribute("aria-label", (direction === 1 ? "上移" : "下移") + layer.name);
         row.append(move);
       }
       if (layer.kind !== "character" && !isBase(layer)) {
-        const remove = button("×", "layer-remove", () => {
+        const remove = button("", "layer-remove", () => {
           layers = layers.filter(item => item.id !== layer.id);
           if (selected === layer.id) selected = "character";
           update();
         });
+        setControlIcon(remove, "trash");
         remove.setAttribute("aria-label", "删除" + layer.name); row.append(remove);
       }
       fragment.append(row);
@@ -273,7 +324,24 @@
     editSelected();
   }
   function update() { save(); render(); drawStack(); }
+  const displaySelect = $("#scene-display");
+  async function refreshDisplays(id) {
+    const result = await window.desktopPet?.wallpaperDisplay?.(id);
+    if (!result) return;
+    displaySelect.replaceChildren(new Option("跟随主显示器", "primary"), ...result.displays.map(display =>
+      new Option(`${display.label} · ${display.width} × ${display.height}${display.primary ? " · 主屏" : ""}`, String(display.id))));
+    displaySelect.value = String(result.selected);
+    view.wallpaperDisplayId = result.displayId;
+    $("#scene-display-section").hidden = result.displays.length < 2;
+    renderState();
+  }
+  displaySelect.onchange = safely(async () => {
+    const selected = displaySelect.value;
+    await refreshDisplays(selected === "primary" ? selected : Number(selected));
+  });
+
   async function openEditor() {
+    void refreshDisplays().catch(error => message(error.message));
     if (!view.model) return;
     await loaded;
     $("#settings").close();
@@ -288,12 +356,12 @@
     document.documentElement.classList.remove("scene-edit", "scene-preview");
     $("#scene-editor").hidden = true;
     $("#scene-preview").setAttribute("aria-pressed", "false");
-    $("#scene-preview").textContent = "预览";
+    $("#scene-preview .control-label").textContent = "预览";
     window.dispatchEvent(new Event("scene-editor-change"));
   };
   $("#scene-preview").onclick = () => {
     const on = document.documentElement.classList.toggle("scene-preview");
-    $("#scene-preview").textContent = on ? "编辑" : "预览";
+    $("#scene-preview .control-label").textContent = on ? "编辑" : "预览";
     $("#scene-preview").setAttribute("aria-pressed", String(on));
     if (!on) showPetMenu(false);
   };
@@ -305,10 +373,10 @@
     };
     $("#scene-" + name).onchange = save;
   }
-  function addEffect(effect, name) {
+  function addEffect(effect, name, kind = "effect") {
     if (layers.length >= 12) return message("最多可放置 12 个图层。");
     if (layers.filter(layer => layer.kind === "effect").length >= 3) return message("最多同时使用 3 层特效，减少发热与耗电。");
-    const layer = { id: identifier(), kind: "effect", effect, name, opacity: .8, visible: true, ...materialPlacement };
+    const layer = { id: identifier(), kind, [kind]: effect, name, opacity: .8, visible: true, ...materialPlacement };
     layers.push(layer);
     selected = layer.id; $("#scene-choices").hidden = true; update(); message();
   }
@@ -325,8 +393,35 @@
       choice.dataset.type = effect;
       content.append(choice);
     }
+    for (const [filter, [name]] of Object.entries(filters)) {
+      content.append(button(name, "scene-choice", () => addEffect(filter, name, "filter")));
+    }
     grid.replaceChildren(content);
     choices.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
+  $("#scene-add-widget").onclick = () => {
+    const choices = $("#scene-choices");
+    choices.hidden = false;
+    $("#scene-choices-title").textContent = "添加小部件";
+    $("#scene-choice-grid").replaceChildren(...Object.entries(window.sceneWidgets.clocks).map(([widget, name]) =>
+      button(name, "scene-choice", () => {
+        if (layers.length >= 12) return message("最多可放置 12 个图层。");
+        if (widget === "music") $("#scene-music-file").click();
+        else addWidget(widget);
+      })));
+  };
+  function addWidget(widget, media) {
+    const id = identifier();
+    layers.push({ id, kind: "widget", widget, name: window.sceneWidgets.clocks[widget], opacity: 1, visible: true,
+      ...materialPlacement, y: -.28, ...(media ? { media } : {}) });
+    selected = id;
+    $("#scene-choices").hidden = true;
+    update(); message();
+  }
+  $("#scene-widget-text").oninput = event => {
+    if (current().widget !== "reminder") return;
+    current().text = event.target.value;
+    render(); save();
   };
   // Keep the framebuffer size steady during gestures.
   const stage = $("#stage"), fingers = new Map();
@@ -341,9 +436,10 @@
   function paintLayer(layer) {
     const node = layer.kind === "character" ? $("#canvas-host") : nodes.get(layer.id);
     if (node) applyNode(layer, node, layers.indexOf(layer));
+    panoramas.get(layer.id)?.update(layer, visible && layer.visible);
     if (!$("#scene-editor").hidden && layer === current()) editSelected();
   }
-  bindRotationGestures(stage, {
+  const cancelRotation = bindRotationGestures(stage, {
     target: gestureLayer,
     readAngle: layer => layer.rotation,
     rotate: (layer, angle) => { layer.rotation = angle; paintLayer(layer); },
@@ -425,27 +521,36 @@
     layer.scale = Math.min(3, Math.max(.3, layer.scale * Math.exp(-event.deltaY / 700)));
     paintLayer(layer); save();
   }, { passive: false });
-  for (const type of ["image", "video"]) {
+  for (const type of ["image", "video", "panorama", "web"]) {
     const picker = $("#scene-" + type + "-file");
     $("#scene-add-" + type).onclick = () => picker.click();
     picker.onchange = (event) => importMedia(event, type);
   }
+  $("#scene-music-file").onchange = event => importMedia(event, "music");
   async function importMedia(event, type) {
     const file = event.target.files[0];
     event.target.value = "";
     if (!file) return;
     if (layers.length >= 12) return message("最多可放置 12 个图层。");
-    const supported = type === "video" ? file.type === "video/mp4" : ["image/png", "image/jpeg", "image/webp"].includes(file.type);
-    if (!supported) return message(type === "video" ? "请选择 MP4 视频。" : "请选择 PNG、JPG 或 WebP 图片。");
+    const video = { mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska", avi: "video/x-msvideo", wmv: "video/x-ms-wmv" };
+    const extension = file.name.split(".").at(-1).toLowerCase();
+    const isImage = ["image/png", "image/jpeg", "image/webp"].includes(file.type);
+    const html = ["html", "htm", "xhtml"].includes(extension);
+    const audioType = { mp3: "audio/mpeg", ogg: "audio/ogg", wav: "audio/wav" };
+    const mime = type === "music" ? audioType[extension] : type === "web" ? html && "text/html" : type === "image" ? isImage && file.type :
+      type === "panorama" && isImage ? file.type : video[extension];
+    if (!mime) return message("请选择受支持的背景素材。");
     if (file.size > 64 * 1024 * 1024) return message("单个素材请控制在 64 MB 以内。");
     const id = identifier();
     try {
       const result = await fetch("/api/scene-media", { method: "POST", headers: {
-        "X-Studio-Request": "1", "Content-Type": file.type,
+        "X-Studio-Request": "1", "Content-Type": mime,
       }, body: file });
       const upload = await result.json();
       if (!result.ok) throw new Error(upload.error);
-      const layer = { id, media: upload.media, kind: file.type.startsWith("video/") ? "video" : "image",
+      if (type === "music") { addWidget("music", upload.media); return; }
+      const layer = { id, media: upload.media, kind: type === "web" ? "web" : mime.startsWith("video/") ? "video" : "image",
+        panorama: type === "panorama",
         name: file.name, opacity: 1, visible: true, ...materialPlacement };
       layers.splice(Math.max(1, layers.findIndex(item => item.kind === "character")), 0, layer);
       selected = id; update(); message();
@@ -456,8 +561,10 @@
     control.disabled = true;
     try {
       await loaded;
-      if (!view.state.wallpaperShowing) await commit();
-      await window.desktopPet.toggleWallpaper();
+      const output = await window.desktopPet.wallpaperDisplay();
+      if (output.active) await window.desktopPet.toggleWallpaper(output.displayId);
+      else await window.desktopPet.applyWallpaper(layers, output.displayId);
+      await refreshDisplays();
       view.state = await api("state");
       renderState();
     } finally { control.disabled = false; }
@@ -473,10 +580,9 @@
     const control = $("#scene-apply");
     control.disabled = true;
     try {
+      const output = await window.desktopPet.wallpaperDisplay();
       await commit();
-      view.state = await api("state");
-      if (view.state.wallpaperShowing) showWallpaperResult(true);
-      else await window.desktopPet.toggleWallpaper();
+      await window.desktopPet.applyWallpaper(layers, output.displayId);
       $("#scene-back").click();
       view.state = await api("state");
       renderState();
@@ -485,17 +591,46 @@
   document.addEventListener("visibilitychange", () => setVisible(wallpaper || !document.hidden));
   window.sceneLayers = {
     setVisible, get layers() { return JSON.parse(JSON.stringify(layers)); }, open: openEditor, restore, commit,
-    receive(value) { if (wallpaper) { layers = normalize(value); render(); } },
+    async selectCharacterModel(model, currentModel, switched) {
+      await loaded.catch(() => {});
+      if (wallpaper || !currentModel()) return;
+      try {
+        const owner = localStorage.getItem("luvpet-scene-character-model");
+        switched ||= Boolean(owner && owner !== model);
+        localStorage.setItem("luvpet-scene-character-model", model);
+      } catch { /* The live renderer still tracks model changes. */ }
+      if (!switched) return;
+      cancelRotation();
+      for (const id of [...fingers.keys()]) {
+        fingers.delete(id);
+        if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id);
+      }
+      gesture = null;
+      dragged = changed = false;
+      const layer = layers.find(item => item.kind === "character");
+      Object.assign(layer, characterPlacement);
+      paintLayer(layer);
+      commit().catch(error => message(error.message));
+    },
+    receive(value, external = false) {
+      if (wallpaper || external) {
+        clearTimeout(saveTimer);
+        layers = normalize(value);
+        render();
+        if (external) drawStack();
+      }
+    },
     async firstFrame() {
       if (!wallpaper || firstFrameSent) return;
       firstFrameSent = true;
       await loaded.catch(() => {});
       setVisible(true);
       const deadline = performance.now() + 2100;
-      while (performance.now() < deadline && layers.some(layer => {
+      while (performance.now() < deadline && (!window.modelSlots?.ready || layers.some(layer => {
         const node = nodes.get(layer.id);
-        return layer.visible && layer.media && (layer.kind === "video" ? node?.readyState < 2 : !node?.complete);
-      })) await new Promise(resolve => setTimeout(resolve, 40));
+        return layer.visible && layer.media && (layer.panorama ? !panoramas.get(layer.id)?.ready :
+          layer.kind === "video" ? node?.readyState < 2 : layer.kind === "image" && !node?.complete);
+      }))) await new Promise(resolve => setTimeout(resolve, 40));
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       window.desktopPet.wallpaperFirstFrame();
     },

@@ -4,11 +4,16 @@ const $ = (selector) => document.querySelector(selector);
 const labels = { action: "动作", expression: "表情", costume: "衣装", voice: "语音", favorites: "收藏" };
 const loopKinds = ["action", "expression", "voice", "costume"];
 const directions = { body: "正面动作", left: "左向动作", right: "右向动作", other: "其他动作" };
+const actionTriggers = {
+  tap: "点击", swipe: "滑动", drag: "拖动", hold: "按住", menu: "菜单",
+  parameter: "参数触发", area: "区域触发", manual: "手动播放",
+};
 const view = {
   catalog: null, state: null, tab: "action", importRevision: 0,
   onlyFavorites: false, favoriteCategory: "all", request: 0, model: null,
   petWindow: document.documentElement.hasAttribute("data-desktop-pet"), modelSize: null,
   wallpaper: document.documentElement.hasAttribute("data-wallpaper"),
+  modelSlot: document.documentElement.hasAttribute("data-model-slot"),
   app: null, mouthIds: [], mouth: 0, thumbnails: new Map(), visibleVoice: null,
   currentAction: null, currentExpression: null, modelKey: null, volume: null,
   switchingCostume: false, desiredCostume: null, modelReady: Promise.resolve(),
@@ -27,8 +32,10 @@ let toastTimer;
 let actionTimer;
 let audioGeneration = 0;
 let thumbnailBusy = false;
+let closeSpineMenu;
 let preferenceQueue = Promise.resolve();
 const pendingPreferences = new Map();
+window.viewerInteraction.setBirthdaySource(() => view.state?.workshopBirthday);
 
 function preferenceValue(key) {
   return pendingPreferences.has(key) ? pendingPreferences.get(key).value : view.state.settings[key];
@@ -58,19 +65,39 @@ function toast(message) {
 
 function showWallpaperResult(applied) {
   $("#wallpaper-result-title").textContent = applied ? "壁纸已应用" : "壁纸已退出";
-  $("#wallpaper-result-message").textContent = applied ? "已设为主屏幕壁纸。" : "已恢复桌面的原壁纸。";
+  $("#wallpaper-result-message").textContent = applied ? "已设为动态壁纸。" : "已恢复桌面的原壁纸。";
   if (!$("#wallpaper-result").open) $("#wallpaper-result").showModal();
 }
 
-async function api(path, data) {
+async function api(path, data, keepalive = false) {
   const response = await fetch(`/api/${path}`, data === undefined ? {} : {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Studio-Request": "1" },
     body: JSON.stringify(data),
+    keepalive,
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || "操作未能完成，请重试");
   return result;
+}
+
+const pendingVariableSaves = new Map();
+async function loadViewerVariables(record) {
+  if (!record) return undefined;
+  const path = "workshop-variables/" + encodeURIComponent(record);
+  await pendingVariableSaves.get(record);
+  return {
+    saved: await api(path).catch(error => { console.warn(error); return {}; }),
+    update(scope, changes) {
+      const save = () => api(path, {scope, changes}, true).catch(console.warn);
+      const previous = pendingVariableSaves.get(record);
+      const pending = previous ? previous.then(save) : save();
+      pendingVariableSaves.set(record, pending);
+      pending.finally(() => {
+        if (pendingVariableSaves.get(record) === pending) pendingVariableSaves.delete(record);
+      });
+    },
+  };
 }
 
 function safely(callback) {
@@ -81,46 +108,27 @@ function currentCostume() {
   return view.catalog?.costumes.find((costume) => costume.id === view.state?.settings.costume);
 }
 
-function itemSymbol(item, kind) {
-  const faces = {
-    neutral: '<path d="M8 10h.01M16 10h.01M8 16h8"/>',
-    smile: '<path d="M8 10h.01M16 10h.01M7 14q5 6 10 0"/>',
-    laugh: '<path d="m6 10 2-2 2 2m4 0 2-2 2 2M7 14h10q-5 9-10 0Z"/>',
-    angry: '<path d="m6 8 4 2m8-2-4 2M8 12h.01M16 12h.01M8 17q4-4 8 0"/>',
-    sad: '<path d="M8 10h.01M16 10h.01M8 17q4-4 8 0m-3-4 1 2-1 1-1-1Z"/>',
-    surprise: '<path d="M8 9h.01M16 9h.01"/><ellipse cx="12" cy="16" rx="2" ry="3"/>',
-    shy: '<path d="M8 10h.01M16 10h.01M10 16q2 2 4 0M6 13l1 1m10-1 1 1"/>',
-    think: '<path d="M7 9h3m4 1h3M8 16h7m2-10 1-2"/>',
-    tired: '<path d="M6 10h4m4 0h4M10 16h4"/>',
-    confident: '<path d="m6 9 4 1m4 0 4-1M8 15q5 4 9-1"/>',
-    wink: '<path d="m6 10 4 1M16 10h.01M8 15q4 4 8 0"/>',
-    dizzy: '<path d="M9 9c-4-3-5 4-1 3 2-1 0-3-1-2m9-1c-4-3-5 4-1 3 2-1 0-3-1-2M9 17h6"/>',
-    singing: '<path d="M7 9h.01M15 9h.01"/><ellipse cx="11" cy="16" rx="2" ry="3"/><path d="M18 3v5l3-1V2Zm0 5-1 1m4-2-1 1"/>',
-    sparkle: '<path d="m8 8 1 2 2 1-2 1-1 2-1-2-2-1 2-1Zm8 0 1 2 2 1-2 1-1 2-1-2-2-1 2-1ZM9 17h6"/>',
-    heart: '<path d="M8 10h.01M16 10h.01M8 15q4 4 8 0M19 5c-4-2-1-5 1-3 2-2 5 1 1 3l-1 1Z"/>',
-    special: '<path d="M8 10h.01M16 10h.01M9 16h6M20 2v4m-2-2h4"/>',
-  };
-  const categories = [
-    [/眩晕/, 'dizzy'], [/歌唱/, 'singing'], [/眨眼/, 'wink'], [/开怀大笑|大笑|咧嘴笑/, 'laugh'],
-    [/生气|气愤|愤怒|不满|厌恶/, 'angry'], [/哭|难过|悲|绝望|寂寞|痛苦/, 'sad'],
-    [/惊|震|慌/, 'surprise'], [/害羞|脸红|尴尬/, 'shy'],
-    [/自信|得意|冷笑|轻蔑|偷笑|窃笑/, 'confident'], [/微笑|浅笑|笑容|含笑|开心|安心/, 'smile'],
-    [/困倦|疲惫|叹气|无聊|泄气/, 'tired'], [/思|困惑|疑|不安|担心|出神|犹豫|忐忑/, 'think'],
-    [/心动/, 'heart'], [/爱心眼|闪亮眼/, 'sparkle'], [/特殊|专属|高光|隐藏|阴影|苍白|面具/, 'special'],
-  ];
-  let paths;
-  if (kind === 'expression') {
-    const category = categories.find(([pattern]) => pattern.test(item.name))?.[1] || 'neutral';
-    paths = '<circle cx="12" cy="12" r="9"/>' + faces[category];
-  } else {
-    paths = {
-      body: '<circle cx="12" cy="5" r="2"/><path d="M12 7v7m-6-4 6 2 6-2m-6 4-4 7m4-7 4 7"/>',
-      left: '<path d="m9 6-5 5 5 5M4 11h9q7 0 7 8"/>',
-      right: '<path d="m15 6 5 5-5 5m5-5h-9q-7 0-7 8"/>',
-      other: '<path d="m4 5 16-2 1 5-16 2ZM5 10v10h16V9M8 5l3 4m3-5 3 4M5 14h16"/>',
-    }[item.category || 'other'];
+function setControlIcon(holder, name) {
+  const namespace = "http://www.w3.org/2000/svg";
+  let glyph = holder.firstElementChild;
+  if (!glyph?.classList.contains("control-icon")) {
+    glyph = document.createElementNS(namespace, "svg");
+    glyph.classList.add("control-icon");
+    glyph.setAttribute("viewBox", "0 0 24 24");
+    glyph.setAttribute("aria-hidden", "true");
+    glyph.append(document.createElementNS(namespace, "use"));
+    holder.prepend(glyph);
   }
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+  const symbol = "control-icons.svg#" + name;
+  const use = glyph.firstElementChild;
+  if (use.getAttribute("href") !== symbol) use.setAttribute("href", symbol);
+}
+
+for (const holder of document.querySelectorAll("[data-icon]")) setControlIcon(holder, holder.dataset.icon);
+
+function actionTypes(item) {
+  const triggers = Array.isArray(item.triggerTypes) ? item.triggerTypes.filter(type => Object.hasOwn(actionTriggers, type)) : [];
+  return triggers.length ? triggers : ["manual"];
 }
 
 function favoriteSet() {
@@ -158,7 +166,7 @@ function makeItem(item, kind, favorites) {
   if (kind === "voice") {
     const play = document.createElement("span");
     play.className = "voice-play";
-    play.textContent = playing ? "Ⅱ" : "▶";
+    setControlIcon(play, playing ? "pause" : "play");
     const copy = document.createElement("span");
     copy.className = "voice-copy";
     const detail = document.createElement("small");
@@ -185,7 +193,7 @@ function makeItem(item, kind, favorites) {
     } else {
       const symbol = document.createElement("span");
       symbol.className = "item-symbol";
-      symbol.textContent = "♧";
+      setControlIcon(symbol, "wardrobe");
       picture.append(symbol);
     }
     main.append(picture, title);
@@ -198,18 +206,31 @@ function makeItem(item, kind, favorites) {
   } else {
     const symbol = document.createElement("span");
     symbol.className = "item-symbol";
-    symbol.innerHTML = itemSymbol(item, kind);
+    if (kind === "expression") {
+      const type = item.fileType ?? item.file?.match(/\.exp3?\.json$/i)?.[0].toLowerCase();
+      const icon = { ".exp3.json": "expression-modern", ".exp.json": "expression-legacy" }[type];
+      setControlIcon(symbol, icon ?? "file");
+      if (icon) main.title = `${item.name} · ${type}`;
+    } else if (kind === "action") {
+      symbol.classList.add("action-symbols");
+      for (const type of actionTypes(item)) {
+        const holder = document.createElement("span");
+        holder.title = actionTriggers[type];
+        setControlIcon(holder, "action-" + type);
+        symbol.append(holder);
+      }
+    } else setControlIcon(symbol, "action-manual");
     main.append(symbol, title);
     if (kind === "action") {
-      const direction = document.createElement("small");
-      direction.textContent = directions[item.category];
-      main.append(direction);
+      const typeLabel = document.createElement("small");
+      typeLabel.textContent = actionTypes(item).map(type => actionTriggers[type]).join(" · ");
+      main.append(typeLabel);
     }
   }
   const heart = document.createElement("button");
   const enabled = favorites.has(item.flag);
   heart.className = "heart-button" + (enabled ? " favorited" : "");
-  heart.textContent = enabled ? "♥" : "♡";
+  setControlIcon(heart, "heart");
   heart.title = enabled ? "取消收藏" : "添加收藏";
   heart.setAttribute("aria-label", heart.title + " " + item.name);
   heart.setAttribute("aria-pressed", String(enabled));
@@ -251,12 +272,11 @@ function refreshCards(entries, favorites) {
     const heart = card.querySelector(".heart-button");
     const enabled = favorites.has(item.flag);
     heart.classList.toggle("favorited", enabled);
-    heart.textContent = enabled ? "♥" : "♡";
     heart.title = enabled ? "取消收藏" : "添加收藏";
     heart.setAttribute("aria-label", heart.title + " " + item.name);
     heart.setAttribute("aria-pressed", String(enabled));
     const voice = card.querySelector(".voice-play");
-    if (voice) voice.textContent = playing ? "Ⅱ" : "▶";
+    if (voice) setControlIcon(voice, playing ? "pause" : "play");
   });
 }
 
@@ -272,7 +292,10 @@ function renderItems() {
   } else entries = itemList(view.tab).map((item) => ({ item, kind: view.tab }));
   if (view.onlyFavorites) entries = entries.filter(({ item }) => favorites.has(item.flag));
   const query = $("#item-search").value.trim().toLocaleLowerCase();
-  if (query) entries = entries.filter(({ item }) => `${item.name} ${item.caption || ""} ${directions[item.category] || ""}`.toLocaleLowerCase().includes(query));
+  if (query) entries = entries.filter(({ item, kind }) => {
+    const triggers = kind === "action" ? actionTypes(item).map(type => actionTriggers[type]).join(" ") : "";
+    return `${item.name} ${item.caption || ""} ${directions[item.category] || ""} ${triggers}`.toLocaleLowerCase().includes(query);
+  });
   const list = $("#items");
   const costumeKey = ["action", "expression", "favorites"].includes(view.tab) ? currentCostume().id : "";
   const context = [view.catalog.id, view.tab, costumeKey, query, view.onlyFavorites, view.favoriteCategory].join("|");
@@ -291,7 +314,7 @@ function renderItems() {
   $("#items").hidden = entries.length === 0;
   const searching = Boolean(query);
   const favoritesEmpty = view.tab === "favorites" || view.onlyFavorites;
-  $("#empty-icon").textContent = searching ? "⌕" : favoritesEmpty ? "♡" : "◇";
+  setControlIcon($("#empty-icon"), searching ? "search" : favoritesEmpty ? "heart" : "file");
   $("#empty-title").textContent = searching ? "无结果" : favoritesEmpty ? "暂无收藏" : `暂无${labels[view.tab]}`;
   $("#empty-reset").hidden = !searching;
   $("#item-search").placeholder = `搜索${labels[view.tab]}`;
@@ -300,7 +323,6 @@ function renderItems() {
   $("#clear-expression").hidden = view.tab !== "expression";
   $("#favorites-filter").classList.toggle("selected", view.onlyFavorites);
   $("#favorites-filter").setAttribute("aria-pressed", String(view.onlyFavorites));
-  $("#favorites-filter span").textContent = view.onlyFavorites ? "♥" : "♡";
   $("#favorites-filter").title = hasLoop ? "收藏列表与循环范围" : "收藏表情";
   $("#playback-bar").hidden = !hasLoop;
   const scope = hasLoop && view.onlyFavorites;
@@ -325,20 +347,23 @@ function renderItems() {
 function renderState() {
   if (!view.state || !view.catalog) return;
   const renderOnly = view.catalog.renderOnly === true;
+  const viewerPackage = view.catalog.viewerPackage === true;
   document.documentElement.toggleAttribute("data-render-only", renderOnly);
   $("#open-performance").hidden = renderOnly || view.petWindow || view.wallpaper;
   $("#performance-toggle").hidden = renderOnly || view.petWindow || view.wallpaper;
   $("#performance-toggle").setAttribute("aria-pressed", String(Boolean(view.state.settings.performanceEnabled)));
   $("#pet-visibility").setAttribute("aria-pressed", String(view.state.petShowing));
   $("#pet-visibility").title = view.state.petShowing ? "退出桌宠" : "显示桌宠";
-  $("#apply-wallpaper").setAttribute("aria-pressed", String(view.state.wallpaperShowing));
-  $("#apply-wallpaper").title = view.state.wallpaperShowing ? "退出壁纸" : "应用壁纸";
-  const menuEnabled = renderOnly ? view.state.thirdPartyMenuEnabled : view.state.touchMenuEnabled !== false;
+  const outputActive = view.wallpaperDisplayId === undefined ? view.state.wallpaperShowing
+    : view.state.wallpaperDisplays?.includes(view.wallpaperDisplayId);
+  $("#apply-wallpaper").setAttribute("aria-pressed", String(Boolean(outputActive)));
+  $("#apply-wallpaper").title = outputActive ? "退出壁纸" : "应用壁纸";
+  const menuEnabled = viewerPackage ? view.state.thirdPartyMenuEnabled : view.state.touchMenuEnabled !== false;
   $("#touch-menu").checked = menuEnabled;
-  $("#touch-menu").closest("label").title = renderOnly ? "从右下角三点打开菜单" : "点击角色腿部打开菜单";
+  $("#touch-menu").closest("label").title = viewerPackage ? "从右下角三点打开菜单" : "点击角色腿部打开菜单";
   if (!menuEnabled && !$("#pet-menu").hidden) showPetMenu(false);
   updateThirdPartyMenuButton();
-  document.title = view.catalog.name.replace(/（Garupa）/g, "") + " · LovePet";
+  document.title = view.catalog.name.replace(/（Garupa）/g, "") + " · LuvPet";
   const settings = view.state.settings;
   $("#captions-toggle").checked = Boolean(settings.captions);
   if (renderOnly) { updateSubtitle(); return; }
@@ -376,10 +401,49 @@ function updateTabIndicator() {
 }
 
 async function applySelection(state, imported = false) {
+  const previousModel = view.placementModel ?? view.modelRecord ?? view.catalog?.id;
+  const selectedModel = state.modelRecord ?? state.role;
+  const switchedModel = Boolean(previousModel && selectedModel !== previousModel);
   imported ||= view.modelRecord !== undefined && view.modelRecord !== state.modelRecord;
   view.modelRecord = state.modelRecord;
   view.state = state;
+  if (!state.role) {
+    if (view.model || view.catalog) {
+      ++view.request;
+      view.viewerPlayer?.stop();
+      view.viewerPlayer = view.viewer = view.viewerCostume = null;
+      view.model = view.catalog = view.exapiPosition = null;
+      window.exapiRenderer?.close();
+      stopViewerAudio();
+      if (view.app) disposeModels(view.app.stage.removeChildren());
+      updateRoleVisibility();
+    }
+    return;
+  }
   const roleChanged = view.catalog?.id !== state.role;
+  if (!view.wallpaper && !view.modelSlot) {
+    const currentModel = () => (view.state.modelRecord ?? view.state.role) === selectedModel;
+    if ((switchedModel || !view.placementModel) && view.placementReset?.model !== selectedModel) {
+      const reset = async () => {
+        if (view.petWindow) {
+          view.cancelPetRotation?.();
+          const frame = await window.desktopPet.setPlacementModel(selectedModel);
+          if (!currentModel()) return;
+          view.petRotation = frame?.rotation ?? 0;
+          if (frame) view.sizePreview = frame;
+        } else await window.sceneLayers?.selectCharacterModel(selectedModel, currentModel, switchedModel);
+        if (currentModel()) view.exapiPosition = null;
+      };
+      view.placementReset = { model: selectedModel, promise: reset() };
+    }
+    const pending = view.placementReset;
+    if (pending?.model === selectedModel) {
+      await pending.promise;
+      if (view.placementReset === pending) view.placementReset = null;
+    }
+    if (!currentModel()) return;
+    view.placementModel = selectedModel;
+  }
   if (imported || roleChanged || (view.catalog.voiceLibraryRevision || 0) !== (state.voiceLibraryRevision || 0)) {
     const revision = view.importRevision;
     const catalog = await api("catalog/" + state.role);
@@ -388,6 +452,7 @@ async function applySelection(state, imported = false) {
     view.viewer = null;
     view.viewerOutfit = null;
     view.viewerCostume = null;
+    if (roleChanged) { view.exapiPosition = null; updateRoleVisibility(); }
     if (roleChanged) view.currentExpression = null;
     view.itemsSignature = "";
     if (roleChanged) $("#item-search").value = "";
@@ -409,26 +474,44 @@ function resetModelView() {
     // Reusing the preview renderer can change its host size without a window resize.
     syncRendererSize(width, height);
   }
-  const scene = view.wallpaper || document.documentElement.matches(".scene-edit, .immersive-preview");
+  const scene = view.wallpaper || view.modelSlot || document.documentElement.matches(".scene-edit, .immersive-preview");
   const layer = scene ? view.sceneCharacter : null;
   const angle = view.petWindow ? view.petRotation ?? 0 : layer?.rotation ?? 0;
   const radians = angle * Math.PI / 180;
   const sin = Math.sin(radians), cos = Math.cos(radians);
   const zoom = layer?.scale ?? 1;
-  let scale = Math.min(width * .9 / modelSize.width, height * .94 / modelSize.height) * zoom;
-  let offset = height * .48 * zoom;
+  const authored = !view.petWindow && (!layer || layer.useModelPlacement)
+    ? window.viewerRuntime.workshopPlacement(view.viewerCostume, model, height) : undefined;
+  const fitScale = Math.min(width * .9 / modelSize.width, height * .94 / modelSize.height);
+  const authoredScale = authored?.scale ?? fitScale;
+  // Keep the authored scene reachable in the embedded preview. Full scenes use their own placement.
+  const previewScale = scene || view.petWindow ? authoredScale : Math.min(authoredScale, fitScale);
+  let scale = previewScale * zoom;
+  const offsetX = (authored?.x ?? 0) * zoom;
+  let offsetY = (authored?.y ?? height * .48) * zoom;
   if (view.petWindow && angle) {
     const modelWidth = scale * modelSize.width, modelHeight = scale * modelSize.height;
     const fit = Math.min(1, width * .98 / (Math.abs(cos) * modelWidth + Math.abs(sin) * modelHeight),
       height * .98 / (Math.abs(sin) * modelWidth + Math.abs(cos) * modelHeight));
     scale *= fit;
-    offset *= fit;
+    offsetY *= fit;
   }
   model.scale.set(scale);
-  model.anchor.set(.5, 1);
+  model.anchor.set(.5, authored ? .5 : 1);
   model.angle = angle;
-  model.position.set(x + width * (.5 + (layer?.x ?? 0)) - sin * offset,
-    y + height * (.5 + (layer?.y ?? 0)) + cos * offset);
+  model.position.set(x + width * (.5 + (layer?.x ?? 0)) + cos * offsetX - sin * offsetY,
+    y + height * (.5 + (layer?.y ?? 0)) + sin * offsetX + cos * offsetY);
+  if (view.exapiPosition) {
+    const scaleX = width / Math.max(1, screen.width);
+    const scaleY = height / Math.max(1, screen.height);
+    model.position.set(x + view.exapiPosition.x * scaleX, y + height - view.exapiPosition.y * scaleY);
+  }
+  for (const plane of view.roleLayers?.planes || []) {
+    plane.position.copyFrom(model.position);
+    plane.scale.copyFrom(model.scale);
+    plane.pivot.copyFrom(model.pivot);
+    plane.rotation = model.rotation;
+  }
   if (view.petWindow) {
     const style = host.parentElement.style;
     style.setProperty("--pet-left", `${x}px`);
@@ -437,6 +520,9 @@ function resetModelView() {
   }
   subtitleDrag.layout();
   placePetMenu();
+  view.viewerPlayer?.position();
+  positionSpineMenu();
+  window.exapiRenderer?.position();
 }
 
 function setSceneCharacterTransform(layer) {
@@ -470,7 +556,7 @@ function placePetMenu() {
   hint.style.left = anchorX + "px";
   hint.style.top = anchorY + "px";
   const menu = $("#pet-menu");
-  const thirdParty = view.catalog?.renderOnly;
+  const thirdParty = view.catalog?.viewerPackage;
   const x = thirdParty ? anchorX + 16 - menu.offsetWidth : stage.left + bounds.x + bounds.width * .73;
   const y = thirdParty ? anchorY - menu.offsetHeight - 12 : stage.top + bounds.y + bounds.height * .36;
   menu.style.left = Math.max(6, Math.min(innerWidth - menu.offsetWidth - 6, x)) + "px";
@@ -478,13 +564,14 @@ function placePetMenu() {
 }
 
 function updateThirdPartyMenuButton() {
-  const visible = (view.petWindow || view.wallpaper) && view.model && view.catalog?.renderOnly &&
+  const visible = (view.petWindow || view.wallpaper) && view.model && view.catalog?.viewerPackage &&
     view.state?.thirdPartyMenuEnabled && $("#pet-menu").hidden;
   $("#pet-menu-button").hidden = !visible;
   if (visible) placePetMenu();
 }
 
 function showPetMenu(show = $("#pet-menu").hidden) {
+  if (show) closeSpineMenu?.();
   const menu = $("#pet-menu");
   menu.hidden = !show;
   $("#pet-menu-button").hidden = true;
@@ -492,9 +579,14 @@ function showPetMenu(show = $("#pet-menu").hidden) {
     const action = button.dataset.menu;
     const loop = loopKinds.includes(action);
     button.hidden = view.catalog?.renderOnly && (loop || action === "reset");
-    if (loop) button.textContent = (view.state.looping[action] ? "停止循环" : "循环") +
-      (action === "action" && view.state.settings.performanceEnabled ? "演出" : action === "costume" ? "换装" : labels[action]);
-    if (action === "stop") button.textContent = view.wallpaper ? "退出壁纸" : "退出桌宠";
+    if (loop) {
+      const enabled = Boolean(view.state.looping[action]);
+      button.disabled = view.catalog.viewerWorkbench && !enabled && !itemList(action).length;
+      button.setAttribute("aria-pressed", String(enabled));
+      button.querySelector(".control-label").textContent = (enabled ? "停止循环" : "循环") +
+        (action === "action" && view.state.settings.performanceEnabled ? "演出" : action === "costume" ? "换装" : labels[action]);
+    }
+    if (action === "stop") button.querySelector(".control-label").textContent = view.wallpaper ? "退出壁纸" : "退出桌宠";
   }
   if (show) placePetMenu();
   else updateThirdPartyMenuButton();
@@ -514,43 +606,58 @@ $("#pet-menu").onclick = safely(async (event) => {
   }
 });
 
+function followModelPointer(point) {
+  const model = view.model;
+  const internal = model?.internalModel;
+  if (!internal) return;
+  if (!point) { internal.focusController.focus(0, 0); return; }
+  if (view.viewerPlayer?.parameters.state.mouseTracking === false) return;
+  const stage = $("#canvas-host").getBoundingClientRect();
+  const target = model.toModelPosition(new PIXI.Point(point.x - stage.left, point.y - stage.top));
+  internal.focusController.focus(target.x / internal.originalWidth * 2 - 1, 1 - target.y / internal.originalHeight * 2);
+}
+
 if (view.wallpaper) {
-  let holdTimer, press, following;
-  function focus(point) {
-    const model = view.model;
-    const internal = model?.internalModel;
-    if (!internal) return;
-    if (!point) { internal.focusController.focus(0, 0); return; }
-    const stage = $("#canvas-host").getBoundingClientRect();
-    const target = model.toModelPosition(new PIXI.Point(point.x - stage.left, point.y - stage.top));
-    internal.focusController.focus(target.x / internal.originalWidth * 2 - 1, 1 - target.y / internal.originalHeight * 2);
-  }
+  let press;
   window.desktopPet.watchWallpaperPointer(({ action, x, y }) => {
     const point = { x: x * innerWidth, y: y * innerHeight };
+    if (action !== "cancel") {
+      const gazePoint = action === "leave" ? null : point;
+      followModelPointer(gazePoint);
+      window.modelSlots?.wallpaperGaze(gazePoint);
+    }
+    const hovering = action === "hover" || action === "leave";
+    if (hovering || action === "move") {
+      const pointInSlot = window.modelSlots?.hoverAt(action === "leave" ? null : point);
+      if (!pointInSlot) forwardSpinePointer(action, point, "wallpaper");
+    }
+    if (hovering) return;
+    if (window.modelSlots?.forward(action, point)) return;
+    if (action !== "move") forwardSpinePointer(action, point, "wallpaper");
     if (action === "down") {
+      if (beginViewerDrag(point, "wallpaper")) return;
       press = point;
-      clearTimeout(holdTimer);
-      holdTimer = setTimeout(() => { following = true; focus(point); }, 300);
     } else if (action === "move" && press) {
-      if (following) focus(point);
-      else if (Math.hypot(point.x - press.x, point.y - press.y) > 8) { clearTimeout(holdTimer); press = null; }
+      if (Math.hypot(point.x - press.x, point.y - press.y) > 8) press = null;
     } else if (action === "up" || action === "cancel") {
-      clearTimeout(holdTimer);
-      if (following) focus(null);
-      else if (press && action === "up") {
-        const target = document.elementFromPoint(point.x, point.y)?.closest("#pet-menu button, #pet-menu-button");
+      const consumed = endViewerDrag("wallpaper", action === "cancel");
+      if (!consumed && (press || viewerDragClick) && action === "up") {
+        const target = document.elementFromPoint(point.x, point.y)?.closest("#pet-menu button, #pet-menu-button, #viewer-menu button, #exapi-bubble button, .scene-widget button");
         if (target) target.click();
         else view.interactAt?.({ clientX: point.x, clientY: point.y });
       }
-      following = false;
       press = null;
+      viewerDragClick = false;
+    } else if (action === "move") {
+      moveViewerDrag(point, "wallpaper");
     }
   });
 }
 
 function setImmersive(active) {
   document.documentElement.classList.toggle("immersive-preview", active);
-  $("#immersive-preview").textContent = active ? "退出纯享" : "纯享";
+  $("#immersive-preview .control-label").textContent = active ? "退出纯享" : "纯享";
+  $("#immersive-preview").setAttribute("aria-pressed", String(active));
   window.desktopPet?.fullscreen?.(active);
   resetModelView();
 }
@@ -581,9 +688,292 @@ function watchScreenDensity(update) {
 
 function disposeModels(models) {
   for (const model of models) {
+    const textures = model.roleLayerTextures;
     model.internalModel?.off("beforeModelUpdate", updateMouth);
     model.destroy({ children: true });
+    for (const texture of textures || []) texture.destroy(true);
   }
+}
+
+const viewerAudio = [audio, new Audio(), new Audio()];
+const viewerAudioMuted = new Set();
+const viewerAudioTokens = [0, 0, 0];
+let viewerVoiceOwner;
+let viewerCaption, viewerCaptionEnd, viewerCaptionRevision = 0;
+let viewerDrag, viewerDragClick = false;
+
+function beginViewerDrag(point, id) {
+  if (viewerDrag || !view.viewerPlayer || !view.model || !$("#model-loading").hidden || !$("#viewer-menu").hidden
+      || document.documentElement.matches(".scene-edit:not(.scene-preview)")) return false;
+  const player = view.viewerPlayer;
+  const rect = $("#canvas-host").getBoundingClientRect();
+  const position = new PIXI.Point(point.x - rect.left, point.y - rect.top);
+  const target = player.dragAt(position.x, position.y);
+  if (!target) return false;
+  const { model, parameters, items } = target;
+  const pressed = items.filter(item => item.type === 2);
+  viewerDrag = { ...target, id, player, rect, origin: point, last: model.toModelPosition(position),
+    active: pressed.length > 0 && parameters.start(pressed) };
+  return true;
+}
+
+function moveViewerDrag(point, id) {
+  const drag = viewerDrag;
+  if (drag?.id !== id || view.viewerPlayer !== drag.player || drag.model.destroyed) return;
+  if (!drag.moved) {
+    if (Math.hypot(point.x - drag.origin.x, point.y - drag.origin.y) < 3) return;
+    drag.moved = true;
+    drag.active = drag.parameters.start(drag.items, drag.active);
+  }
+  if (!drag.active) return;
+  const next = drag.model.toModelPosition(new PIXI.Point(point.x - drag.rect.left, point.y - drag.rect.top));
+  drag.parameters.move({ x: next.x - drag.last.x, y: next.y - drag.last.y });
+  drag.last = next;
+}
+
+function endViewerDrag(id, canceled) {
+  viewerDragClick = false;
+  if (viewerDrag?.id !== id) return false;
+  const completed = viewerDrag;
+  viewerDrag = null;
+  if (completed.active && !completed.model.destroyed) completed.parameters.finish(canceled);
+  const released = !canceled && completed.player.releasePointer(completed);
+  viewerDragClick = !canceled && !released && !completed.active && !completed.moved;
+  return released || completed.active || completed.moved;
+}
+
+const viewerDragHost = $("#canvas-host");
+const spinePointer = window.spineWorkshop.bindPointerSurface(viewerDragHost, () => {
+  const root = document.documentElement.classList;
+  if (!$("#model-loading").hidden || (root.contains("scene-edit") && !root.contains("scene-preview"))) return;
+  return view.model?.spineWorkshop;
+}, event => {
+  if (event.target !== view.app?.view || (event.type !== "pointerdown" && window.modelSlots?.ownsHover)) return;
+  const rect = viewerDragHost.getBoundingClientRect();
+  return {x: event.clientX - rect.left, y: event.clientY - rect.top};
+});
+function forwardSpinePointer(action, point, pointerId) {
+  if (!view.model?.spineWorkshop) return;
+  const {x, y} = point ?? {};
+  const event = {pointerId, clientX: x, clientY: y, isPrimary: true, button: 0, pointerType: "mouse",
+    target: Number.isFinite(x) && Number.isFinite(y) ? document.elementFromPoint(x, y) : null,
+    type: action === "hover" ? "pointermove" : `pointer${action}`};
+  if (action === "hover" || action === "leave" || action === "move") spinePointer.hover(event);
+  else spinePointer[action]?.(event);
+}
+viewerDragHost.addEventListener("pointerdown", event => {
+  if (!event.isPrimary) {
+    if (viewerDrag) endViewerDrag(viewerDrag.id, true);
+    return;
+  }
+  viewerDragClick = false;
+  if (event.button !== 0 || event.altKey || !beginViewerDrag({ x: event.clientX, y: event.clientY }, event.pointerId)) return;
+  viewerDragHost.setPointerCapture(event.pointerId);
+  event.stopImmediatePropagation();
+}, true);
+viewerDragHost.addEventListener("pointermove", event => {
+  if (viewerDrag?.id !== event.pointerId) return;
+  moveViewerDrag({ x: event.clientX, y: event.clientY }, event.pointerId);
+  event.stopImmediatePropagation();
+}, true);
+for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  viewerDragHost.addEventListener(name, event => {
+    if (viewerDrag?.id !== event.pointerId) return;
+    endViewerDrag(event.pointerId, name !== "pointerup");
+    event.stopImmediatePropagation();
+  }, true);
+}
+
+function stopViewerAudio(channel) {
+  for (const [index, player] of viewerAudio.entries()) {
+    if (channel !== undefined && index !== channel) continue;
+    viewerAudioTokens[index]++;
+    player.pause();
+    player.loop = false;
+    if (index === 0) stopLocal("voice");
+  }
+}
+
+function muteViewerAudio(channel = 0, muted) {
+  if (muted) viewerAudioMuted.add(channel);
+  else viewerAudioMuted.delete(channel);
+  if (viewerAudio[channel]) viewerAudio[channel].muted = muted;
+}
+
+function hideViewerCaption() {
+  viewerCaptionRevision++;
+  setViewerCaption("");
+}
+
+function setViewerCaption(text, duration) {
+  clearTimeout(viewerCaptionEnd);
+  viewerCaption = text || "";
+  updateSubtitle();
+  if (viewerCaption) {
+    viewerCaptionEnd = setTimeout(() => { viewerCaption = ""; updateSubtitle(); },
+      Number.isFinite(duration) && duration > 0 ? Math.min(duration, 120000) : Math.min(10000, 1300 + text.length * 130));
+  }
+}
+
+function positionSpineMenu() {
+  if (!closeSpineMenu) return;
+  const menu = $("#viewer-menu");
+  const stage = $("#canvas-host").getBoundingClientRect();
+  const width = menu.offsetWidth, height = menu.offsetHeight;
+  menu.style.left = Math.max(6, Math.min(innerWidth - width - 6, stage.left + (stage.width - width) / 2)) + "px";
+  menu.style.top = Math.max(6, Math.min(innerHeight - height - 6, stage.top + (stage.height - height) / 2)) + "px";
+}
+
+function showSpineMenu(page, choose) {
+  closeSpineMenu?.();
+  if (!$("#pet-menu").hidden) showPetMenu(false);
+  const menu = $("#viewer-menu");
+  function close() {
+    if (closeSpineMenu !== close) return;
+    closeSpineMenu = undefined;
+    menu.hidden = true;
+    menu.replaceChildren();
+  }
+  closeSpineMenu = close;
+  menu.hidden = false;
+  window.viewerMenu.render(menu, page, new Set(), entry => choose(entry.group), close);
+  positionSpineMenu();
+  return close;
+}
+
+async function playViewerAudio(action, current, owner) {
+  const index = action.channel ?? 0;
+  const player = viewerAudio[index];
+  if (!player) return;
+  const token = ++viewerAudioTokens[index];
+  const captionRevision = viewerCaptionRevision;
+  if (action.text) {
+    setTimeout(() => {
+      if (token === viewerAudioTokens[index] && current() && captionRevision === viewerCaptionRevision) {
+        setViewerCaption(action.text, action.textDuration);
+      }
+    }, action.textDelay ?? action.soundDelay ?? 0);
+  }
+  if (action.soundDelay) await new Promise(resolve => setTimeout(resolve, action.soundDelay));
+  if (token !== viewerAudioTokens[index] || !current()) return;
+  player.pause();
+  player.loop = Boolean(action.soundLoop);
+  player.muted = viewerAudioMuted.has(index);
+  player.volume = action.soundVolume ?? 1;
+  player.src = action.sound;
+  if (index === 0) await enableAudio();
+  if (token !== viewerAudioTokens[index] || !current()) return;
+  if (index === 0) viewerVoiceOwner = owner;
+  await player.play();
+  const duration = Number.isFinite(player.duration) ? Math.min(player.duration * 1000, 120000) : 0;
+  if (action.waitForCompletion && !action.motion && !player.loop && duration) {
+    await new Promise(resolve => setTimeout(resolve, duration));
+  }
+  return player.loop ? 0 : duration + (action.soundDelay ?? 0);
+}
+
+function prepareModelClippingMask(model, settings) {
+  const { gl } = view.app.renderer;
+  const maxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+  window.viewerRuntime.setModelClippingMask(model, gl, 1024, maxSize, settings);
+}
+
+function attachViewerPlayer(model, packed, host) {
+  return window.viewerPlayer.create(model, packed, view.viewer, {
+    current: () => view.model === model,
+    playing: () => !document.hidden,
+    stage: () => host.getBoundingClientRect(),
+    error: error => toast(error.message),
+    showControls: () => { if (view.state.thirdPartyMenuEnabled) showPetMenu(true); },
+    sceneMotion: call => window.modelSlots?.invokeMotion(call),
+    prepareTextureFiltering(target, level) {
+      window.viewerRuntime.setModelTextureFiltering(target, view.app.renderer, level);
+    },
+    prepareClippingMask: prepareModelClippingMask,
+    loops: () => new Set(loopKinds.filter(kind => view.state.looping[kind])),
+    async toggle(kind) {
+      if (!loopKinds.includes(kind)) return;
+      if (view.state.looping[kind]) await api("stop", { kind });
+      else await api("operate", { kind, loop: true, random: true });
+    },
+    async control(action) {
+      if (action.type === "layer") {
+        const sprite = view.roleLayers?.sprites.get(action.item);
+        if (sprite) sprite.visible = !sprite.visible;
+      } else if (action.type === "reset") await stopAll();
+    },
+    async outfit(key) {
+      const costume = view.catalog.costumes.find(item => item.viewerKey === key);
+      if (costume) {
+        if (costume.id !== view.state.settings.costume) await chooseCostume(costume.id);
+        return;
+      }
+      view.viewerOutfit = key;
+      await loadModel(view.modelKey, true);
+    },
+    addChild(child, children, root) {
+      const stage = view.app.stage;
+      stage.addChild(child);
+      const ordered = [{ model: root, layer: 0 }, ...children].sort((a, b) => a.layer - b.layer);
+      for (const [index, actor] of ordered.entries()) stage.setChildIndex(actor.model, index + (view.roleLayers ? 1 : 0));
+    },
+    childAttached(key) {
+      const costume = view.catalog.costumes.find(item => item.viewerActor === key);
+      if (!costume || costume.id === view.state.settings.costume || view.switchingCostume) return;
+      view.modelCostumeId = costume.id;
+      view.modelKey = `${view.catalog.id}:${costume.id}`;
+      void chooseCostume(costume.id).catch(error => toast(error.message));
+    },
+    caption: setViewerCaption,
+    sound: playViewerAudio,
+    followVoice(target, parameters) {
+      target.internalModel.on("beforeModelUpdate", () => {
+        if (target !== (viewerVoiceOwner ?? view.model) || audio.paused || audio.ended || !analyser) {
+          parameters.applyLipSync();
+          return;
+        }
+        analyser.getByteTimeDomainData(audioData);
+        parameters.applyLipSync(audioData);
+      });
+    },
+    stopSound: stopViewerAudio,
+    muteSound: muteViewerAudio,
+  });
+}
+
+async function createRoleLayers(layers, bounds) {
+  if (!layers?.length) return null;
+  const planes = [new PIXI.Container(), new PIXI.Container()];
+  const textures = new Map();
+  const sprites = new Map();
+  for (const layer of layers) {
+    if (textures.has(layer.asset)) continue;
+    const url = asset(layer.asset);
+    const image = new Image();
+    image.src = url;
+    textures.set(layer.asset, image.decode().then(() => {
+      if (image.width > 4096 || image.height > 4096) return null;
+      return PIXI.Texture.from(image);
+    }).catch(() => null));
+  }
+  const loaded = await Promise.all(layers.map(layer => textures.get(layer.asset)));
+  let pixels = 0;
+  for (const texture of new Set(loaded.filter(Boolean))) pixels += texture.width * texture.height;
+  planes[1].roleLayerTextures = [...new Set(loaded.filter(Boolean))];
+  if (pixels <= 24_000_000) layers.forEach((layer, index) => {
+    const texture = loaded[index];
+    if (!texture) return;
+    const sprite = new PIXI.Sprite(texture);
+    sprite.anchor.set(.5);
+    sprite.position.set(bounds.x + bounds.width * layer.x, bounds.y + bounds.height * layer.y);
+    sprite.scale.set(bounds.width * layer.width / texture.width);
+    sprite.angle = layer.rotation;
+    sprite.alpha = layer.opacity;
+    sprite.visible = layer.visible;
+    planes[layer.plane === "behind" ? 0 : 1].addChild(sprite);
+    sprites.set(layer.id, sprite);
+  });
+  return { planes, sprites };
 }
 
 function synchronizeMotionFades(model, metadata = {}) {
@@ -638,12 +1028,26 @@ async function loadModel(key, keepCurrent = false) {
   view.modelKey = key;
   stopLocal("action");
   stopLocal("voice");
+  window.exapiRenderer?.close();
+  closeSpineMenu?.();
+  if (view.viewerPlayer || view.model?.spineWorkshop) {
+    if (viewerDrag) endViewerDrag(viewerDrag.id, true);
+    view.viewerPlayer?.stop();
+    view.viewerPlayer = null;
+    hideViewerCaption();
+    stopViewerAudio();
+    viewerAudioMuted.clear();
+    for (const player of viewerAudio) player.muted = false;
+    audio.volume = 1;
+  }
   view.currentExpression = null;
   $("#model-loading").hidden = false;
   $("#stage-error").hidden = true;
+  $("#stage-error p").textContent = "预览加载失败";
   const host = $("#canvas-host");
   if (!view.petWindow && !view.wallpaper && !keepCurrent) {
     view.model = null;
+    window.spineWorkshop.showAppearanceControls($("#spine-appearance"), null);
     if (view.app) {
       disposeModels(view.app.stage.removeChildren());
       view.app.renderer.clear();
@@ -671,39 +1075,56 @@ async function loadModel(key, keepCurrent = false) {
     const costume = currentCostume();
     const url = `/api/preview/${view.catalog.id}/${costume.id}`;
     let packed = null;
-    if (view.catalog.viewerPackage) {
-      const viewer = view.viewer || await window.viewerInteraction.load(asset("viewer.json"));
+    if (view.catalog.viewerPackage && !costume.spine) {
+      const viewer = view.viewer || await window.viewerInteraction.load(asset("viewer.json"), view.catalog.viewerControls,
+        view.catalog.workshopPackage === true, await loadViewerVariables(view.modelRecord));
       if (token !== view.request) return;
       view.viewer = viewer;
-      packed = await viewer.prepare(view.viewerOutfit || viewer.initial);
+      if (costume.viewerCostumeNumber) viewer.variables.set("selected_costume", costume.viewerCostumeNumber);
+      const outfit = view.viewerOutfit ?? costume.viewerKey;
+      view.viewerOutfit = null;
+      packed = await viewer.prepare(viewer.select(outfit));
     }
-    const metadata = packed?.metadata || await previewConfig(url, view.importRevision);
+    const metadata = costume.spine ? null : packed?.metadata || await previewConfig(url, view.importRevision);
+    const spineVariables = costume.spine ? await loadViewerVariables(view.modelRecord) : undefined;
     if (token !== view.request) return;
-    const model = await PIXI.live2d.Live2DModel.from(metadata, { autoInteract: false, motionPreload: "NONE" });
-    if (!packed) synchronizeMotionFades(model, metadata);
-    if (token !== view.request) { model.destroy({ children: true }); return; }
-    if (model.internalModel.coreModel.isUsingMasking?.()) {
-      const gl = view.app.renderer.gl;
-      // The default 256-pixel mask atlas leaks lip textures at high zoom.
-      model.internalModel.renderer.setClippingMaskBufferSize(Math.min(1024, gl.getParameter(gl.MAX_TEXTURE_SIZE)));
-    }
+    const model = costume.spine
+      ? await window.spineWorkshop.open(asset("viewer.json"), "/vendor/pixi-spine.js", {
+        play: action => playViewerAudio(action, () => view.model === model, model),
+        stop: stopViewerAudio, mute: muteViewerAudio, hideText: hideViewerCaption,
+        caption: setViewerCaption, dialogue: showSpineMenu,
+      }, () => view.model === model && !document.hidden, call => window.modelSlots?.invokeMotion(call), spineVariables)
+      : await PIXI.live2d.Live2DModel.from(metadata, { autoInteract: false, motionPreload: "NONE" });
+    if (!packed && !costume.spine) synchronizeMotionFades(model, metadata);
+    const bounds = model.spineWorkshop?.bounds ?? model.getLocalBounds();
+    const roleLayers = await createRoleLayers(view.catalog.roleLayers, bounds);
+    if (token !== view.request) { disposeModels([model, ...(roleLayers?.planes || [])]); return; }
+    if (!packed && !costume.spine) prepareModelClippingMask(model);
     const outgoing = view.app.stage.removeChildren();
     view.model = model;
     view.modelCostumeId = costume.id;
     view.viewerCostume = packed;
-    const { width, height } = model.getLocalBounds();
+    const { width, height } = bounds;
     view.modelSize = { width, height };
-    view.mouthIds = metadata.pageMouthIds || [];
+    view.mouthIds = metadata?.pageMouthIds || [];
     view.app.stage.addChild(model);
+    view.roleLayers = roleLayers;
+    if (roleLayers) {
+      view.app.stage.addChildAt(roleLayers.planes[0], 0);
+      view.app.stage.addChild(roleLayers.planes[1]);
+    }
+    view.viewerPlayer = packed ? attachViewerPlayer(model, packed, host) : null;
     model.autoInteract = false;
     resetModelView();
     updateThirdPartyMenuButton();
-    model.internalModel.on("beforeModelUpdate", updateMouth);
+    if (!packed && !costume.spine) model.internalModel.on("beforeModelUpdate", updateMouth);
     view.app.renderer.render(view.app.stage, { clear: true });
     if (view.petWindow) window.desktopPet?.firstFrame?.();
     disposeModels(outgoing);
     host.onpointermove = (event) => {
-      if (!view.model || view.wallpaper || !$("#model-loading").hidden) return;
+      if (!view.model?.internalModel || view.wallpaper || !$("#model-loading").hidden) return;
+      if (view.viewerPlayer?.parameters.state.mouseTracking === false) return;
+      if (event.target.closest?.("#spine-appearance")) return;
       const hostBounds = host.getBoundingClientRect();
       const { x, y, width, height } = view.sizePreview ?? { x: 0, y: 0, width: hostBounds.width, height: hostBounds.height };
       const horizontal = (event.clientX - hostBounds.left - x) / width;
@@ -714,7 +1135,7 @@ async function loadModel(key, keepCurrent = false) {
       }
       view.model.internalModel.focusController.focus(horizontal * 2 - 1, 1 - vertical * 2);
     };
-    host.onpointerleave = () => view.model?.internalModel.focusController.focus(0, 0);
+    host.onpointerleave = () => view.model?.internalModel?.focusController.focus(0, 0);
     host.onpointercancel = host.onpointerleave;
     const regions = costume.hitRegions || {};
     let desktopMenu = regions.menu;
@@ -733,7 +1154,8 @@ async function loadModel(key, keepCurrent = false) {
       const y = event.clientY - rectangle.top;
       const frame = view.sizePreview;
       if (frame && !view.petRotation && (x < frame.x || x > frame.x + frame.width || y < frame.y || y > frame.y + frame.height)) return;
-      if (packed) return packed.hit(view.model, x, y);
+      if (costume.spine) return view.model.spineWorkshop?.hit(x, y);
+      if (packed) return view.viewerPlayer.hitAt(x, y, !view.state.thirdPartyMenuEnabled);
       const point = view.model.toModelPosition(new PIXI.Point(x, y));
       const internal = view.model.internalModel;
       if (costume.cubism3) {
@@ -756,7 +1178,7 @@ async function loadModel(key, keepCurrent = false) {
       const cursor = (point) => {
         const { gl } = view.app.renderer;
         if (drag || view.petRotationGesture || subtitleDrag.dragging || performance.now() < zoomActiveUntil ||
-            [$("#pet-menu"), $("#pet-menu-button")].some(node => !node.hidden && rectContains(node.getBoundingClientRect(), point))) return setHit(true);
+            [$("#pet-menu"), $("#pet-menu-button"), $("#viewer-menu"), $("#exapi-bubble")].some(node => !node.hidden && rectContains(node.getBoundingClientRect(), point))) return setHit(true);
         if (!point || !view.model || !gl) {
           previousPoint = undefined;
           return setHit(false);
@@ -776,7 +1198,8 @@ async function loadModel(key, keepCurrent = false) {
         previousPoint = { x, y };
         lastPixelRead = now;
         gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-        setHit(pixel[3] > 8 || Boolean(hitRegion({ clientX: point.x, clientY: point.y })));
+        const hit = hitRegion({ clientX: point.x, clientY: point.y });
+        setHit(pixel[3] > 8 || Boolean(packed ? hit?.region : hit));
       };
       view.stopPetCursor?.();
       view.stopPetCursor = window.desktopPet.watchCursor(cursor);
@@ -805,7 +1228,7 @@ async function loadModel(key, keepCurrent = false) {
       host.onpointerup = host.onpointercancel = host.onlostpointercapture = endDrag;
       host.onpointerleave = () => {
         if (!suppressClick) endDrag();
-        view.model?.internalModel.focusController.focus(0, 0);
+        view.model?.internalModel?.focusController.focus(0, 0);
       };
       host.onwheel = (event) => {
         if (!event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -825,24 +1248,22 @@ async function loadModel(key, keepCurrent = false) {
     view.interactAt = safely(async (event) => {
       if (document.documentElement.classList.contains("scene-edit") && !document.documentElement.classList.contains("scene-preview")) return;
       if (!view.model || !$("#model-loading").hidden) return;
-      const region = hitRegion(event);
-      if (view.catalog.renderOnly) {
-        if (!packed) return;
-        const rect = host.getBoundingClientRect();
-        const onModel = view.model.getBounds().contains(event.clientX - rect.left, event.clientY - rect.top);
-        const action = region || onModel ? packed.choose(region) : null;
-        if (!action) return;
-        if (action.outfit) {
-          view.viewerOutfit = action.outfit;
-          await loadModel(view.modelKey, true);
-        } else {
-          if (action.sound) await applyPlay({ kind: "voice", item: { url: action.sound, caption: action.text, name: action.text } });
-          if (action.expression) await view.model.expression(action.expression);
-          if (action.motion) await view.model.motion(action.motion, 0, 3);
-        }
+      if (view.model.spineWorkshop) {
+        const frame = host.getBoundingClientRect();
+        view.model.spineWorkshop.tap(event.clientX - frame.left, event.clientY - frame.top);
         return;
       }
+      const hit = hitRegion(event);
+      if (view.catalog.viewerPackage) {
+        if (!packed) return;
+        if (hit) window.exapiRenderer?.clicked(hit.name);
+        view.viewerPlayer.handlePointer(hit?.region, hit?.opaque, !view.state.thirdPartyMenuEnabled, hit?.actor,
+          host.getBoundingClientRect(), view.app.screen);
+        return;
+      }
+      const region = hit;
       if (!region) return;
+      window.exapiRenderer?.clicked(region);
       if (region === "menu") {
         if (view.state.touchMenuEnabled !== false && (view.petWindow || view.wallpaper)) showPetMenu();
         return;
@@ -859,9 +1280,16 @@ async function loadModel(key, keepCurrent = false) {
       else renderState();
     });
     host.onclick = (event) => {
+      if (event.target === host && viewerDragClick) {
+        viewerDragClick = false;
+        return view.interactAt(event);
+      }
       if (event.target === view.app.view && !suppressClick) return view.interactAt(event);
     };
     if (view.wallpaper) window.sceneLayers?.firstFrame();
+    view.viewerPlayer?.start();
+    model.spineWorkshop?.start();
+    window.spineWorkshop.showAppearanceControls($("#spine-appearance"), model.spineWorkshop, view.viewerPlayer);
     setTimeout(() => {
       if (token !== view.request || !view.model) return;
       if (!view.petWindow && !view.wallpaper) {
@@ -874,10 +1302,12 @@ async function loadModel(key, keepCurrent = false) {
     if (token === view.request) {
       if (keepCurrent && view.app) {
         view.model = null;
+        window.spineWorkshop.showAppearanceControls($("#spine-appearance"), null);
         disposeModels(view.app.stage.removeChildren());
         view.app.renderer.clear();
       }
       $("#stage-error").hidden = false;
+      if (currentCostume()?.spine) $("#stage-error p").textContent = error.message;
       if (view.petWindow && !view.model) window.desktopPet?.firstFrame?.();
       console.error("Model preview", error);
     }
@@ -993,19 +1423,13 @@ function enableAudio() {
 }
 
 function updateMouth() {
-  const core = view.model?.internalModel.coreModel;
+  const core = view.model?.internalModel?.coreModel;
   if (!core || !view.mouthIds.length) return;
   if (audio.paused || audio.ended || !analyser) { view.mouth = 0; return; }
-  let target = 0;
-  if (analyser && !audio.paused) {
-    analyser.getByteTimeDomainData(audioData);
-    target = Math.min(1, audioData.reduce((total, value) => total + Math.abs(value - 128) / 128, 0) / audioData.length * 10);
-  }
+  analyser.getByteTimeDomainData(audioData);
+  const target = Math.min(1, audioData.reduce((total, value) => total + Math.abs(value - 128) / 128, 0) / audioData.length * 10);
   view.mouth += (target - view.mouth) * .35;
-  for (const id of view.mouthIds) {
-    if (core.addParameterValueById) core.addParameterValueById(id, view.mouth);
-    else if (core.addToParamFloat) core.addToParamFloat(id, view.mouth);
-  }
+  window.viewerRuntime.applyMouth(core, view.mouthIds, view.mouth, false);
 }
 
 async function playItem(kind, item) {
@@ -1055,6 +1479,7 @@ async function applyPlay(data) {
   if (kind === "voice") {
     const generation = ++audioGeneration;
     audio.pause();
+    viewerVoiceOwner = undefined;
     audio.src = item.url ?? asset(item.file);
     view.visibleVoice = item;
     updateSubtitle();
@@ -1067,8 +1492,9 @@ async function applyPlay(data) {
     }
   } else if (kind === "action") {
     clearTimeout(actionTimer);
+    if (item.viewerEvent && !await view.viewerPlayer?.workbench({ ...item, viewerActor: currentCostume().viewerActor })) return;
     view.currentAction = item;
-    await view.model?.motion("page_" + item.id, 0, 3);
+    if (!item.viewerEvent) await view.model?.motion("page_" + item.id, 0, 3);
     const key = view.modelKey;
     actionTimer = setTimeout(() => {
       if (key !== view.modelKey || view.currentAction?.id !== item.id) return;
@@ -1077,9 +1503,12 @@ async function applyPlay(data) {
       updatePlaying();
     }, item.duration * 1000);
   } else if (kind === "expression") {
-    if (item.file) {
+    if (item.viewerExpression) {
+      if (!await view.viewerPlayer?.workbench({ ...item, viewerActor: currentCostume().viewerActor })) return;
+      view.currentExpression = item.id;
+    } else if (item.file) {
       const model = view.model;
-      const manager = model?.internalModel.motionManager.expressionManager;
+      const manager = model?.internalModel?.motionManager.expressionManager;
       if (!manager) return;
       const applied = await model.expression(String(item.id));
       if (view.model !== model) return;
@@ -1095,12 +1524,8 @@ async function applyPlay(data) {
 
 function resetExpression() {
   view.currentExpression = null;
-  const manager = view.model?.internalModel.motionManager.expressionManager;
-  if (manager) {
-    manager.reserveExpressionIndex = -1;
-    manager.currentExpression = manager.defaultExpression;
-    manager.resetExpression();
-  }
+  view.viewerPlayer?.clearWorkbenchExpression();
+  window.viewerRuntime.clearExpression(view.model);
   renderItems();
 }
 
@@ -1108,14 +1533,15 @@ function stopLocal(kind) {
   if (kind === "voice") {
     ++audioGeneration;
     audio.pause();
+    viewerVoiceOwner = undefined;
     view.visibleVoice = null;
     view.mouth = 0;
     updateSubtitle();
   } else if (kind === "action") {
     clearTimeout(actionTimer);
     view.currentAction = null;
-    const manager = view.model?.internalModel.motionManager;
-    manager?.stopAllMotions();
+    if (view.viewerPlayer) view.viewerPlayer.stopWorkbenchMotion();
+    else view.model?.internalModel?.motionManager.stopAllMotions();
   } else if (kind === "expression") resetExpression();
   updatePlaying();
   if (view.catalog) renderItems();
@@ -1174,10 +1600,11 @@ function enableCaptionDrag(card, bounds, report = () => {}) {
 }
 
 function updateSubtitle() {
-  const visible = Boolean((view.visibleVoice?.caption || view.visibleVoice?.name) && view.state?.settings.captions && !audio.ended);
+  const text = viewerCaption || (!audio.ended && (view.visibleVoice?.caption || view.visibleVoice?.name));
+  const visible = Boolean(text && view.state?.settings.captions);
   subtitle.hidden = !visible;
   if (visible) {
-    $("#subtitle-text").textContent = view.visibleVoice.caption || view.visibleVoice.name;
+    $("#subtitle-text").textContent = text;
   }
   subtitleDrag.layout();
 }
@@ -1192,14 +1619,15 @@ function updatePlaying() {
 async function stopAll() {
   view.state = await api("reset", {});
   for (const kind of ["action", "voice", "costume"]) stopLocal(kind);
+  view.viewerPlayer?.clearLayerExpressions();
   resetExpression();
   renderState();
 }
 
 async function boot() {
   if (window.desktopPet) {
-    document.title = "LovePet";
-    $(".brand span").textContent = "LovePet";
+    document.title = "LuvPet";
+    $(".brand span").textContent = "LuvPet";
   }
   if (view.petWindow && window.desktopPet.getFrame) {
     const frame = await window.desktopPet.getFrame();
@@ -1209,27 +1637,32 @@ async function boot() {
   view.standalone = true;
   view.state = await api("state");
   updateRoleVisibility();
-  if (!view.state.role) return;
-  await applySelection(view.state);
+  if (view.state.role) await applySelection(view.state);
   watchRoleEvents();
 }
 
 function updateRoleVisibility() {
-  const desktopControls = !view.petWindow && !view.wallpaper && Boolean(window.desktopPet) && Boolean(view.state.role);
-  $("#pet-visibility").hidden = !desktopControls;
+  if (!view.state) return;
+  const hasScene = Boolean(view.state.role || window.modelSlots?.count);
+  const desktopControls = !view.petWindow && !view.wallpaper && Boolean(window.desktopPet) && hasScene;
+  $("#pet-visibility").hidden = !desktopControls || !view.state.role;
+  $("#open-model-slots").hidden = view.petWindow || view.wallpaper || !window.desktopPet;
   $("#apply-wallpaper").hidden = !desktopControls;
   $("#open-settings").hidden = view.petWindow || view.wallpaper || !window.desktopPet;
-  document.documentElement.toggleAttribute("data-no-model", !view.state.role);
+  document.documentElement.toggleAttribute("data-no-model", !hasScene);
   $("#immersive-preview").hidden = !desktopControls;
   if (view.standalone) {
     document.body.classList.add("standalone-preview");
     $("#exit-preview").hidden = Boolean(window.desktopPet);
     $(".breadcrumb").hidden = !view.state.role;
     $("#import-role").hidden = !view.state.role;
-    $(".content").hidden = !view.state.role;
-    $("#role-welcome").hidden = Boolean(view.state.role);
+    $(".content").hidden = !hasScene;
+    $("#role-welcome").hidden = hasScene;
+    $(".control-panel").hidden = !view.state.role;
+    if (!view.state.role) $("#model-loading").hidden = true;
+    if (view.wallpaper && hasScene && !view.state.role) void window.sceneLayers?.firstFrame();
     if (window.desktopPet?.pickRole) {
-      $("#import-formats").textContent = "选择 Live2D 模型 JSON、LPK 或 WPK。ZIP 仅支持 BandoriLove 单角色发行包。";
+      $("#import-formats").textContent = "选择 WPK、LPK 或 Live2D 模型 JSON。";
       $("#import-first-role").textContent = "选择文件";
     }
   }
@@ -1258,7 +1691,10 @@ function watchRoleEvents() {
       await Promise.all(Object.entries(tracks).map(([kind, item]) => applyPlay({ kind, item, costume })));
     }
     else if (event.type === "scene") window.sceneLayers?.receive(event.data);
-    else if (event.type === "stop" || (event.type === "ended" && event.data !== "voice")) stopLocal(event.data);
+    else if (event.type === "exapi-scene") window.sceneLayers?.receive(event.data, true);
+    else if (event.type === "slots") window.modelSlots?.render(event.data);
+    else if (event.type === "exapi") await window.exapiRenderer?.receive(event.data);
+    else if (event.type === "stop" || (event.type === "ended" && event.data !== "voice" && !view.catalog?.viewerWorkbench)) stopLocal(event.data);
     else if (event.type === "clear-expression") resetExpression();
     else if (event.type === "reset") { for (const kind of loopKinds) stopLocal(kind); }
     else if (event.type === "notice") toast(event.data);
@@ -1277,7 +1713,7 @@ function watchRoleEvents() {
 for (const id of ["#import-first-role", "#import-role"]) {
   $(id).addEventListener("click", () => {
     if (window.desktopPet?.pickRole) window.openModelLibrary?.();
-    else $("#role-zip").click();
+    else toast("请在 LuvPet Windows 中选择模型文件。");
   });
 }
 $("#exit-preview").addEventListener("click", safely(async () => {
@@ -1331,20 +1767,6 @@ async function loadRolePackage(message, load) {
   }
 }
 
-$("#role-zip").addEventListener("change", (event) => {
-  const file = event.target.files[0];
-  if (!file) return;
-  event.target.value = "";
-  loadRolePackage(`正在加载 ${file.name}…`, async () => {
-    const response = await fetch("/api/import", {
-      method: "POST", headers: { "Content-Type": "application/zip", "X-Studio-Request": "1" }, body: file,
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error);
-    return true;
-  });
-});
-
 document.querySelectorAll("[data-tab]").forEach((button) => button.addEventListener("click", () => setTab(button.dataset.tab)));
 document.querySelectorAll("[data-filter]").forEach((button) => button.addEventListener("click", () => {
   view.favoriteCategory = button.dataset.filter;
@@ -1386,7 +1808,7 @@ $("#loop-interval").addEventListener("change", safely((event) =>
 ));
 for (const [id, key] of [["#captions-toggle", "captions"], ["#body-toggle", "bodyOnly"], ["#click-through-toggle", "preventClickThrough"], ["#touch-menu", "touchMenuEnabled"]]) {
   $(id).addEventListener("change", safely(async (event) => {
-    const preference = id === "#touch-menu" && view.catalog?.renderOnly ? "thirdPartyMenuEnabled" : key;
+    const preference = id === "#touch-menu" && view.catalog?.viewerPackage ? "thirdPartyMenuEnabled" : key;
     try { view.state = await api("preference", { key: preference, value: event.target.checked }); }
     finally { renderState(); }
   }));
@@ -1405,10 +1827,64 @@ $("#open-performance").onclick = createPerformanceEditor({
   save: (role, costume, preset, group) => api("performance/save", { role, costume, preset, group }),
 });
 $("#open-settings").onclick = safely(async () => {
+  $("#workshop-birthday").value = view.state?.workshopBirthday || "";
+  $("#open-workshop-export").hidden = !window.desktopPet?.exportWorkshop || !view.catalog?.viewerPackage || view.catalog?.sourceModelJson;
   $("#settings").showModal();
-  if (window.desktopPet) $("#pet-placement").value = await window.desktopPet.placement();
+  if (window.desktopPet) {
+    const placement = await window.desktopPet.placement();
+    $("#pet-placement").value = placement;
+    $("#quick-button-toggle").checked = await window.desktopPet.quickButton();
+    await showWindowTargets(placement === "window");
+  }
 });
-$("#pet-placement").onchange = safely(async (event) => window.desktopPet.placement(event.target.value));
+$("#workshop-birthday").onchange = safely(async event => {
+  const input = event.target;
+  const value = input.value.trim();
+  if (value && !window.viewerInteraction.validBirthday(value)) {
+    input.value = view.state?.workshopBirthday || "";
+    throw new Error("生日请按月-日填写，例如 08-16");
+  }
+  view.state = await api("preference", { key: "workshopBirthday", value });
+  input.value = view.state.workshopBirthday;
+});
+$("#open-workshop-export").onclick = () => {
+  $("#workshop-export-status").hidden = true;
+  $("#workshop-export").showModal();
+};
+for (const [id, includeConfig] of [["#export-workshop-config", true], ["#export-workshop-base", false]]) {
+  $(id).onclick = safely(async () => {
+    const status = $("#workshop-export-status");
+    const buttons = [$("#export-workshop-config"), $("#export-workshop-base")];
+    for (const button of buttons) button.disabled = true;
+    try {
+      if (await window.desktopPet.exportWorkshop(includeConfig, view.catalog.workshopPackage ? "wpk" : "lpk")) $("#workshop-export").close();
+    } catch (error) {
+      status.textContent = error.message.replace(/^Error invoking remote method '[^']+': Error: /, "");
+      status.hidden = false;
+    } finally {
+      for (const button of buttons) button.disabled = false;
+    }
+  });
+}
+async function showWindowTargets(active) {
+  $("#pet-window-picker").hidden = !active;
+  if (!active) return;
+  const { targets, attached } = await window.desktopPet.attachToWindow();
+  const selector = $("#pet-attach-window");
+  selector.replaceChildren(new Option("选择窗口", ""), ...targets.map(item => new Option(item.title, item.id)));
+  selector.value = targets.some(item => item.id === attached?.id) ? attached.id : "";
+}
+$("#pet-placement").onchange = safely(async (event) => {
+  const choice = event.target.value;
+  if (choice !== "window") await window.desktopPet.placement(choice);
+  await showWindowTargets(choice === "window");
+});
+$("#pet-attach-window").onchange = safely(async event => {
+  if (event.target.value) await window.desktopPet.attachToWindow(event.target.value);
+});
+$("#quick-button-toggle").onchange = safely(async event => {
+  event.target.checked = await window.desktopPet.quickButton(event.target.checked);
+});
 $("#performance-toggle").onclick = safely(() => savePreference("performanceEnabled", !view.state.settings.performanceEnabled));
 $("#immersive-preview").onclick = () => setImmersive(!document.documentElement.classList.contains("immersive-preview"));
 window.addEventListener("scene-editor-change", () => { showPetMenu(false); resetModelView(); });
@@ -1432,6 +1908,11 @@ $("#clear-expression").addEventListener("click", safely(async () => {
 }));
 $("#reload-preview").addEventListener("click", safely(() => loadModel(view.modelKey)));
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("#viewer-menu").hidden) {
+    closeSpineMenu?.();
+    view.viewerPlayer?.closeMenu();
+    return;
+  }
   if (event.key === "Escape" && document.documentElement.classList.contains("immersive-preview")) setImmersive(false);
   if (event.key === "/" && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) { event.preventDefault(); $("#item-search").focus(); }
   if (event.target.matches("[role=tab]") && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
@@ -1442,11 +1923,17 @@ document.addEventListener("keydown", (event) => {
     next.focus();
   }
 });
-audio.addEventListener("ended", () => { view.visibleVoice = null; updateSubtitle(); updatePlaying(); renderItems(); });
+audio.addEventListener("ended", () => {
+  viewerVoiceOwner = undefined;
+  view.visibleVoice = null;
+  updateSubtitle();
+  updatePlaying();
+  renderItems();
+});
 audio.addEventListener("error", () => { if (audio.src) toast("语音载入失败，请重试"); });
 const canvasHost = $("#canvas-host");
 if (view.petWindow) {
-  bindRotationGestures(canvasHost, {
+  view.cancelPetRotation = bindRotationGestures(canvasHost, {
     target: () => view.model && canvasHost,
     readAngle: () => view.petRotation ?? 0,
     rotate: (_host, angle) => { view.petRotation = angle; resetModelView(); },

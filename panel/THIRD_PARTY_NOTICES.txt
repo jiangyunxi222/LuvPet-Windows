@@ -15,6 +15,9 @@ https://docs.python.org/3/license.html
 PyInstaller — GPL 2.0 with a special exception for generated applications
 https://pyinstaller.org/en/stable/license.html
 
+websockets — BSD 3-Clause license
+https://github.com/python-websockets/websockets/blob/16.0/LICENSE
+
 Character models, motions, textures, voices, and subtitles retain their existing rights and attribution.
 
 tsParticles Engine and Slim Bundle — MIT license

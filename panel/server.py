@@ -1,4 +1,4 @@
-"""Local model storage and playback for BandoriLovePet."""
+"""Local model storage and playback for LuvPet."""
 
 import argparse
 import base64
@@ -8,20 +8,25 @@ import mimetypes
 import math
 import os
 import random
+import re
 import secrets
+import socket
 import tempfile
 import threading
 import time
 import sys
+import uuid
 import zipfile
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import role_package
 import viewer_package
+import viewer_workbench
 import live2d_runtime
-from desktop_library import DesktopLibrary, MEDIA_TYPES
+from desktop_library import DesktopLibrary, MEDIA_TYPES, document, portable_layers, write
 
 HERE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 WEB = Path(os.environ.get("BANDORILOVE_WEB_DIR", HERE / "web"))
@@ -50,7 +55,10 @@ def atomic_write(path, value):
 
 
 class Studio:
-    def __init__(self):
+    def __init__(self, profile=None):
+        self.profile = HERE if profile is None else profile
+        self.closed = False
+        self.exapi = None
         self.lock = threading.RLock()
         self.import_lock = threading.Lock()
         self.active_package = None
@@ -66,7 +74,8 @@ class Studio:
         self.pet_visible = False
         self.wallpaper_showing = False
         self.wallpaper_active = False
-        self.state_path = HERE / ".local/state.json"
+        self.wallpaper_displays = []
+        self.state_path = self.profile / ".local/state.json"
         try:
             self.saved = read(self.state_path)
         except (OSError, ValueError):
@@ -76,7 +85,7 @@ class Studio:
         if not isinstance(self.saved.get("roles"), dict):
             self.saved["roles"] = {}
         self.current = None
-        self.library = DesktopLibrary(HERE)
+        self.library = DesktopLibrary(self.profile)
         self.model_record = None
         self.jobs = {kind: 0 for kind in LOOP_INTERVALS}
         self.looping = {kind: False for kind in self.jobs}
@@ -85,41 +94,10 @@ class Studio:
         self.repeat_at = {}
         self.playing = {}
 
-    def import_role(self, source, length):
-        if not 0 < length <= role_package.MAX_BYTES:
-            raise ValueError("请选择不超过 2 GB 的角色 ZIP")
-        if not self.import_lock.acquire(blocking=False):
-            raise ValueError("另一个角色包正在加载")
-        staged = None
-        try:
-            staged = tempfile.TemporaryDirectory(prefix="BandoriLove-role-", ignore_cleanup_errors=True)
-            folder = Path(staged.name)
-            archive = folder / "role.zip"
-            with archive.open("wb") as stream:
-                remaining = length
-                while remaining:
-                    chunk = source.read(min(remaining, 1024 * 1024))
-                    if not chunk:
-                        raise ValueError("角色包传输不完整")
-                    stream.write(chunk)
-                    remaining -= len(chunk)
-            root = folder / "role"
-            role, catalog = self.read_role_archive(archive, root)
-            archive.unlink()
-            previous = self.activate_role(root, role, catalog, temporary=staged)
-            staged = None
-            if previous is not None:
-                previous.cleanup()
-        finally:
-            if staged is not None:
-                staged.cleanup()
-            self.import_lock.release()
-
-
     def read_role_archive(self, archive, root):
         role, catalog = role_package.extract(archive, root)
         if WEB != HERE / "web":
-            live2d_runtime.import_runtime(archive, HERE / ".local/runtime")
+            live2d_runtime.import_runtime(archive, self.profile / ".local/runtime")
         return role, catalog
 
 
@@ -130,33 +108,53 @@ class Studio:
         try:
             if not entry.is_absolute() or not entry.is_file():
                 raise ValueError("请选择本机的 Live2D 模型文件")
-            runtime = HERE / ".local/runtime"
+            runtime = self.profile / ".local/runtime"
             assets = None
             plain_preview = None
+            viewer_renderers = set()
             suffix = entry.suffix.lower()
-            if suffix == ".zip":
+            workshop = suffix == ".wpk" or suffix == ".zip" and viewer_package.is_workshop_zip(entry)
+            if suffix == ".zip" and not workshop:
                 if not 0 < entry.stat().st_size <= role_package.MAX_BYTES:
                     raise ValueError("请选择不超过 2 GB 的角色 ZIP")
-                staged = tempfile.TemporaryDirectory(prefix="BandoriLove-role-", ignore_cleanup_errors=True)
+                staged = tempfile.TemporaryDirectory(prefix="LuvPet-role-", ignore_cleanup_errors=True)
                 root = Path(staged.name) / "role"
                 role, catalog = self.read_role_archive(entry, root)
-            elif suffix in {".lpk", ".wpk"}:
-                staged = tempfile.TemporaryDirectory(prefix="BandoriLove-viewer-package-", ignore_cleanup_errors=True)
-                destination = Path(staged.name) / "preview"
-                loader = viewer_package.wpk_preview if suffix == ".wpk" else viewer_package.lpk_preview
-                preview_entry, title = loader(entry, destination)
-                root, role, catalog, assets, plain_preview = role_package.inspect_plain_model(preview_entry)
-                catalog["viewerPackage"] = True
-                assets = frozenset(file.name for file in destination.iterdir() if file.is_file())
-                name = title.strip()[:120] if title and title.strip() else entry.stem
-                role["name"] = catalog["name"] = catalog["costumes"][0]["name"] = name
             elif suffix == ".json" and role_package.is_indexed_folder(entry.parent):
                 root, role, catalog, assets = role_package.inspect_folder(entry)
                 live2d_runtime.import_folder_runtime(root, runtime)
+            elif workshop or suffix in {".lpk", ".json"}:
+                staged = tempfile.TemporaryDirectory(prefix="LuvPet-viewer-package-", ignore_cleanup_errors=True)
+                destination = Path(staged.name) / "preview"
+                plain_json = suffix == ".json"
+                if plain_json:
+                    preview_entry = viewer_package.json_preview(entry, destination)
+                    title = re.sub(r"(?:\.model3?)?\.json$", "", entry.name, flags=re.IGNORECASE)
+                else:
+                    loader = viewer_package.wpk_preview if workshop else viewer_package.lpk_preview
+                    preview_entry, title = loader(entry, destination)
+                identity = role_package.plain_model_identity(entry) if plain_json else None
+                root, role, catalog, _, plain_preview = role_package.inspect_plain_model(preview_entry, identity=identity)
+                catalog["viewerPackage"] = True
+                catalog["workshopPackage"] = workshop
+                catalog["sourceModelJson"] = plain_json
+                extension = destination / "lovepet-extension.json"
+                if extension.is_file():
+                    settings = read(extension)
+                    catalog["roleLayers"] = settings.get("layers", [])
+                    catalog["viewerControls"] = {key: settings[key] for key in ("touch", "menuAreas") if key in settings}
+                assets = frozenset(file.name for file in destination.iterdir() if file.is_file())
+                name = title.strip()[:120] if title and title.strip() else entry.stem
+                role["name"] = catalog["name"] = catalog["costumes"][0]["name"] = name
+                if not catalog["costumes"][0].get("spine"):
+                    viewer_renderers.add(catalog["costumes"][0]["cubism3"])
+                    descriptor = read(destination / "viewer.json")
+                    plain_preview = viewer_workbench.catalog_controls(descriptor, catalog, destination) or plain_preview
+                    viewer_renderers.update(costume["cubism3"] for costume in catalog["costumes"])
             else:
-                root, role, catalog, assets, plain_preview = role_package.inspect_plain_model(entry)
-            if plain_preview is not None:
-                live2d_runtime.require_runtime(runtime, modern=catalog["costumes"][0]["cubism3"])
+                raise ValueError("请选择 WPK、LPK 或 Live2D 模型 JSON")
+            for modern in viewer_renderers:
+                live2d_runtime.require_runtime(runtime, WEB / "vendor", modern=modern)
             with self.lock:
                 record = self.library.remember(entry, role)
                 self.saved["sourceModel"] = record
@@ -195,6 +193,33 @@ class Studio:
             self.plain_preview = plain_preview
             self.emit("selection")
             return previous
+
+    def unload_model(self):
+        if not self.import_lock.acquire(blocking=False):
+            raise ValueError("另一个角色包正在加载")
+        try:
+            with self.lock:
+                for kind in self.jobs:
+                    self.jobs[kind] += 1
+                    self.looping[kind] = False
+                for timer in self.timers.values():
+                    timer.cancel()
+                self.timers.clear()
+                self.playing.clear()
+                self.repeat_at.clear()
+                self.cursors.clear()
+                previous, self.active_package = self.active_package, None
+                self.current = self.model_record = self.plain_preview = self.folder_assets = None
+                self.roles.clear()
+                self.roots.clear()
+                self.catalogs.clear()
+                self.saved.pop("sourceModel", None)
+                self.save()
+                self.emit("selection")
+            if previous:
+                previous.cleanup()
+        finally:
+            self.import_lock.release()
 
 
     def catalog(self, role_id=None):
@@ -264,14 +289,17 @@ class Studio:
         return {
             "role": self.current,
             "modelRecord": self.model_record,
-            "renderOnly": self.plain_preview is not None,
+            "renderOnly": bool(self.current and self.catalog().get("renderOnly")),
             "settings": copy.deepcopy(self.settings()) if self.current else {},
             "touchMenuEnabled": self.saved.get("touchMenuEnabled", True) is not False,
             "thirdPartyMenuEnabled": self.saved.get("thirdPartyMenuEnabled") is True,
+            "workshopBirthday": self.saved.get("workshopBirthday") or "",
             "petShowing": self.pet_showing,
             "petVisible": self.pet_visible,
             "wallpaperShowing": self.wallpaper_showing,
             "wallpaperActive": self.wallpaper_active,
+            "wallpaperDisplays": self.wallpaper_displays.copy(),
+            "exapi": bool(self.exapi and self.exapi.port),
             "looping": self.looping.copy(),
             "playing": self.playing.copy(),
             "sequence": self.sequence,
@@ -279,8 +307,10 @@ class Studio:
 
     def desktop_state(self, data):
         state = tuple(data.get(key) is True for key in ("pet", "petVisible", "wallpaper", "wallpaperActive"))
-        if (self.pet_showing, self.pet_visible, self.wallpaper_showing, self.wallpaper_active) != state:
+        displays = [identifier for identifier in data.get("wallpaperDisplays", []) if type(identifier) is int]
+        if (self.pet_showing, self.pet_visible, self.wallpaper_showing, self.wallpaper_active) != state or self.wallpaper_displays != displays:
             self.pet_showing, self.pet_visible, self.wallpaper_showing, self.wallpaper_active = state
+            self.wallpaper_displays = displays
             self.emit("desktop")
         return self.snapshot()
 
@@ -310,7 +340,7 @@ class Studio:
         if costume is None:
             raise ValueError("衣装不存在")
         stamp = (self.root(role_id) / costume["file"]).stat().st_mtime_ns
-        return HERE / ".local/thumbnails" / f"{role_id}-{costume_id}-{stamp}.webp"
+        return self.profile / ".local/thumbnails" / f"{role_id}-{costume_id}-{stamp}.webp"
 
 
     def page_catalog(self, role_id):
@@ -418,6 +448,18 @@ class Studio:
 
 
     def preference(self, key, value):
+        if key == "workshopBirthday":
+            if value != "":
+                if not isinstance(value, str) or not re.fullmatch(r"\d{2}-\d{2}", value, flags=re.ASCII):
+                    raise ValueError("生日需填写有效的月和日")
+                try:
+                    date(2000, *map(int, value.split("-")))
+                except ValueError as error:
+                    raise ValueError("生日需填写有效的月和日") from error
+            self.saved[key] = value
+            self.save()
+            self.emit("settings")
+            return self.snapshot()
         if key in {"touchMenuEnabled", "thirdPartyMenuEnabled"}:
             if type(value) is not bool:
                 raise ValueError("设置无效")
@@ -764,6 +806,8 @@ class Studio:
     def preview(self, role_id, costume_id):
         role = self.catalog(role_id)
         costume = next(c for c in role["costumes"] if c["id"] == costume_id)
+        if role.get("viewerWorkbench"):
+            return self.plain_preview[costume_id]
         if role.get("renderOnly"):
             return self.plain_preview
         root = self.root(role_id)
@@ -771,8 +815,8 @@ class Studio:
         model = read(path)
         c3 = "FileReferences" in model
         refs = model["FileReferences"] if c3 else model
-        groups = refs.get("Motions" if c3 else "motions", {})
-        startup = groups["Start" if c3 else "start"][0]
+        groups = refs.get("Motions" if c3 else "motions") or {}
+        startup = next(iter(groups.get("Start" if c3 else "start") or []), {})
         import re
 
         textures = refs.get("Textures" if c3 else "textures", []).copy()
@@ -789,22 +833,22 @@ class Studio:
         for item in costume["actions"]:
             definition = {"File" if c3 else "file": base + item["file"]}
             if source_fades:
-                definition.update({fade_in_key: item["fadeIn"] / fade_unit,
-                                   fade_out_key: item["fadeOut"] / fade_unit})
+                for field, key in (("fadeIn", fade_in_key), ("fadeOut", fade_out_key)):
+                    if isinstance(item.get(field), (int, float)):
+                        definition[key] = item[field] / fade_unit
             motions["page_" + str(item["id"])] = [definition]
-        idle = groups.get("Idle" if c3 else "idle", [])
-        if idle:
-            motions["Idle" if c3 else "idle"] = [
-                {
-                    "File" if c3 else "file": base
-                    + idle[0]["File" if c3 else "file"]
-                }
-            ]
+        idle_key, file_key = ("Idle", "File") if c3 else ("idle", "file")
+        idle = groups.get(idle_key) or (groups.get("idle") if c3 else None) or []
+        entry = next((row for row in idle if isinstance(row, dict) and row.get(file_key)), None)
+        if entry:
+            definition = {file_key: base + entry[file_key]}
             if source_fades:
-                motions["Idle" if c3 else "idle"][0].update({
-                    fade_in_key: idle[0]["FadeIn" if c3 else "fade_in"] / fade_unit,
-                    fade_out_key: idle[0]["FadeOut" if c3 else "fade_out"] / fade_unit,
-                })
+                for field, key in (("FadeIn", fade_in_key), ("FadeOut", fade_out_key)):
+                    if isinstance(entry.get(key), (int, float)):
+                        definition[key] = entry[key]
+                    elif c3 and isinstance(entry.get(field), (int, float)):
+                        definition[key] = entry[field] / fade_unit
+            motions[idle_key] = [definition]
         expressions = [
             {
                 "Name" if c3 else "name": str(item["id"]),
@@ -837,20 +881,247 @@ class Studio:
             for key in ("physics", "pose"):
                 if refs.get(key):
                     result[key] = base + refs[key]
-        controller = model.get("Controllers" if c3 else "controllers", {}).get(
-            "LipSync" if c3 else "lip_sync", {}
-        )
-        result["pageMouthIds"] = [
-            item.get("Id", item.get("id"))
-            for item in controller.get("Items", controller.get("items", []))
-        ]
+        mouth_ids = []
+        if c3:
+            for group in model.get("Groups") or []:
+                if not isinstance(group, dict) or (group.get("Target"), group.get("Name")) != ("Parameter", "LipSync"):
+                    continue
+                ids = group.get("Ids")
+                if isinstance(ids, list):
+                    mouth_ids.extend(param for param in ids if isinstance(param, str) and param.strip())
+        if not mouth_ids:
+            controller = model.get("Controllers" if c3 else "controllers", {}).get("LipSync" if c3 else "lip_sync", {})
+            mouth_ids = [item.get("Parameter") or item.get("Id") or item.get("id")
+                         for item in controller.get("Items", controller.get("items", [])) if isinstance(item, dict)]
+        result["pageMouthIds"] = list(dict.fromkeys(param for param in mouth_ids if isinstance(param, str) and param.strip()))
+        if c3 and result["pageMouthIds"]:
+            result["Groups"] = [{"Target": "Parameter", "Name": "LipSync", "Ids": result["pageMouthIds"]}]
         if source_fades:
             result["pageMotionFadePolicy"] = "source"
         return result
 
 
 
-STUDIO = None
+class PanelServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def __init__(self, port, studio, *, primary=False):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.studio = studio
+        self.variable_studio = studio
+        self.primary = primary
+        self.wallpapers = {}
+        self.exapi = None
+        self.slot_id = 0
+        self.slots = {}
+        self.slot_lock = threading.RLock()
+        self.slots_file = studio.library.directory / "slots.json"
+
+    def model_slots(self):
+        with self.slot_lock:
+            return [{"slot": slot, "port": panel.server_port, "model": model,
+                     "name": panel.studio.library.history[panel.studio.model_record]["name"],
+                     "placement": placement} for slot, (panel, _, model, placement) in sorted(self.slots.items())]
+
+    def save_slots(self):
+        if self.primary:
+            write(self.slots_file, {str(slot): {"model": model, "placement": placement}
+                  for slot, (_, _, model, placement) in self.slots.items()})
+
+    def restore_slots(self):
+        for slot, data in document(self.slots_file, {}).items():
+            try:
+                record = self.studio.library.history[data["model"]]
+                self.set_slot(int(slot), Path(record["source"]), data["model"], data.get("placement"), persist=False)
+            except (ValueError, KeyError, TypeError, OSError, zipfile.BadZipFile):
+                continue
+
+    def set_slot(self, slot, source, model=None, placement=None, *, settings=None, variables=None, persist=True):
+        if type(slot) is not int or not 1 <= slot <= 7:
+            raise ValueError("模型槽序号无效")
+        placement = slot_placement(placement, slot)
+        with self.slot_lock:
+            if source is None:
+                previous = self.slots.pop(slot, None)
+                try:
+                    if persist:
+                        self.save_slots()
+                except OSError:
+                    if previous:
+                        self.slots[slot] = previous
+                    raise
+                self.studio.emit("slots", self.model_slots())
+                if previous:
+                    close_snapshot(*previous[:2])
+                return
+            profile = tempfile.TemporaryDirectory(prefix="LuvPet-slot-", ignore_cleanup_errors=True)
+            panel = None
+            try:
+                snapshot = Studio(Path(profile.name))
+                snapshot.saved.update({key: self.studio.saved.get(key) for key in ("touchMenuEnabled", "thirdPartyMenuEnabled")})
+                snapshot.import_selected_model(source)
+                if settings:
+                    snapshot.settings().update(settings)
+                panel = PanelServer(0, snapshot)
+                if variables is None:
+                    panel.variable_studio = self.variable_studio
+                else:
+                    write(snapshot.library.variable_path(snapshot.model_record), variables)
+                panel.slot_id = slot
+                panel.exapi = snapshot.exapi = self.exapi
+                if self.primary and not model:
+                    with self.studio.lock:
+                        model = self.studio.library.remember(source, snapshot.catalog())
+                previous = self.slots.get(slot)
+                self.slots[slot] = (panel, profile, model, placement)
+                try:
+                    if persist:
+                        self.save_slots()
+                except OSError:
+                    if previous:
+                        self.slots[slot] = previous
+                    else:
+                        self.slots.pop(slot)
+                    raise
+                threading.Thread(target=panel.serve_forever, daemon=True).start()
+            except Exception:
+                if panel:
+                    panel.server_close()
+                if "snapshot" in locals() and snapshot.active_package:
+                    snapshot.active_package.cleanup()
+                profile.cleanup()
+                raise
+            self.studio.emit("slots", self.model_slots())
+            if previous:
+                close_snapshot(*previous[:2])
+
+    def position_slot(self, slot, placement):
+        with self.slot_lock:
+            panel, profile, model, old = self.slots[slot]
+            self.slots[slot] = (panel, profile, model, slot_placement({**old, **placement}, slot))
+            try:
+                self.save_slots()
+            except OSError:
+                self.slots[slot] = (panel, profile, model, old)
+                raise
+            self.studio.emit("slots", self.model_slots())
+
+    def open_wallpaper(self, screen_id, layers):
+        studio = self.studio
+        with self.slot_lock:
+            has_slots = bool(self.slots)
+        with studio.lock:
+            record = studio.library.history.get(studio.model_record)
+            if record is None and not has_slots:
+                raise ValueError("请先导入一个模型")
+            entry = Path(record["source"]) if record else None
+            settings = copy.deepcopy(studio.settings()) if record else None
+            variables = studio.library.workshop_variables(studio.model_record) if record else None
+            preferences = {key: studio.saved.get(key) for key in ("touchMenuEnabled", "thirdPartyMenuEnabled", "workshopBirthday")}
+            layers = layers if layers is not None else studio.library.current_scene()
+            layers = portable_layers(layers) if layers else []
+            for layer in layers:
+                if layer.get("media") and studio.library.media(layer["media"]) is None:
+                    raise ValueError("壁纸素材已移动或删除")
+            identifier = uuid.uuid4().hex
+            studio.library.active_scenes[identifier] = layers
+        profile = tempfile.TemporaryDirectory(prefix="LuvPet-wallpaper-", ignore_cleanup_errors=True)
+        panel = None
+        try:
+            snapshot = Studio(Path(profile.name))
+            snapshot.saved.update(preferences)
+            if entry:
+                snapshot.import_selected_model(entry)
+                snapshot.settings().update(settings)
+                if variables:
+                    write(snapshot.library.variable_path(snapshot.model_record), variables)
+            snapshot.library.media_directory = studio.library.media_directory
+            if layers:
+                snapshot.library.save_scene(layers)
+            snapshot.wallpaper_showing = True
+            panel = PanelServer(0, snapshot)
+            panel.exapi = self.exapi
+            snapshot.exapi = self.exapi
+            with self.slot_lock:
+                for slot, (subpanel, _, model, placement) in self.slots.items():
+                    sub = subpanel.studio
+                    with sub.lock:
+                        subrecord = sub.library.history[sub.model_record]
+                        subsettings = copy.deepcopy(sub.settings())
+                    owner = subpanel.variable_studio
+                    with owner.lock:
+                        subvariables = owner.library.workshop_variables(sub.model_record)
+                    panel.set_slot(slot, Path(subrecord["source"]), model, placement, settings=subsettings,
+                                   variables=subvariables, persist=False)
+            with studio.lock:
+                self.wallpapers[identifier] = (screen_id, panel, profile)
+            threading.Thread(target=panel.serve_forever, daemon=True).start()
+            return {"id": identifier, "port": panel.server_port}
+        except Exception:
+            if panel:
+                panel.close_slots()
+                panel.server_close()
+            if "snapshot" in locals() and snapshot.active_package:
+                snapshot.active_package.cleanup()
+            profile.cleanup()
+            with studio.lock:
+                self.wallpapers.pop(identifier, None)
+                previous = studio.library.active_scenes.pop(identifier, [])
+                studio.library.release_media(previous)
+            raise
+
+    def close_wallpaper(self, identifier):
+        with self.studio.lock:
+            item = self.wallpapers.pop(identifier, None)
+        if not item:
+            return
+        _, panel, profile = item
+        close_snapshot(panel, profile)
+        with self.studio.lock:
+            previous = self.studio.library.active_scenes.pop(identifier, [])
+            self.studio.library.release_media(previous)
+
+    def close_slots(self):
+        with self.slot_lock:
+            old = tuple(self.slots.values())
+            self.slots.clear()
+        for panel, profile, _, _ in old:
+            close_snapshot(panel, profile)
+
+
+def slot_placement(placement, slot):
+    if placement is None:
+        return {"x": (.27 if slot % 2 else -.27) * (1 if slot < 3 else 1.65),
+                "y": 0 if slot < 3 else -.22 if slot < 6 else .22, "scale": .58, "rotation": 0}
+    if not isinstance(placement, dict):
+        raise ValueError("模型槽位置无效")
+    result = {}
+    for key, low, high in (("x", -.95, .95), ("y", -.95, .95), ("scale", .1, 4), ("rotation", -180, 180)):
+        value = placement.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+            raise ValueError("模型槽位置无效")
+        result[key] = value
+    return result
+
+
+def close_snapshot(panel, profile):
+    snapshot = panel.studio
+    with snapshot.changed:
+        snapshot.closed = True
+        for timer in snapshot.timers.values():
+            timer.cancel()
+        snapshot.changed.notify_all()
+    panel.shutdown()
+    panel.server_close()
+    panel.close_slots()
+    if snapshot.active_package:
+        snapshot.active_package.cleanup()
+    profile.cleanup()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -886,32 +1157,50 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if WEB != HERE / "web" and path.startswith("/vendor/"):
                 name = path.removeprefix("/vendor/")
-                if name == "index.min.js" and not (HERE / ".local/runtime/live2d.min.js").is_file():
-                    if (HERE / ".local/runtime/live2dcubismcore.min.js").is_file():
+                bundled = WEB / "vendor"
+                installed = self.server.studio.profile / ".local/runtime"
+                if name == "index.min.js" and not any(
+                        (directory / live2d_runtime.LEGACY_CORE).is_file() for directory in (bundled, installed)):
+                    if any((directory / live2d_runtime.CUBISM_CORE).is_file() for directory in (bundled, installed)):
                         return self.respond(200, (WEB / "vendor/cubism4.min.js").read_bytes(), "application/javascript")
                     return self.respond(200, b"", "application/javascript")
                 if name in live2d_runtime.RUNTIMES:
-                    script = HERE / ".local/runtime" / name
-                    if script.is_file():
-                        return self.respond(200, script.read_bytes(), "application/javascript")
+                    for directory in (bundled, installed):
+                        script = directory / name
+                        if script.is_file():
+                            return self.respond(200, script.read_bytes(), "application/javascript")
                     return self.respond(200, b"", "application/javascript")
             if path == "/api/library":
-                return self.respond(200, list(STUDIO.roles.values()))
+                return self.respond(200, list(self.server.studio.roles.values()))
             if path == "/api/state":
-                return self.respond(200, STUDIO.snapshot())
+                return self.respond(200, self.server.studio.snapshot())
+            if path.startswith("/api/workshop-variables/"):
+                record = path.removeprefix("/api/workshop-variables/")
+                studio = self.server.variable_studio
+                with studio.lock:
+                    data = studio.library.workshop_variables(record) if record == self.server.studio.model_record else {}
+                return self.respond(200, data)
+            if path == "/api/slots":
+                return self.respond(200, self.server.model_slots())
+            if path.startswith("/api/exapi-media/") and self.server.exapi:
+                asset = self.server.exapi.asset(path.rsplit("/", 1)[-1])
+                if asset:
+                    mime, content = asset
+                    return self.respond(200, content, mime)
+                return self.respond(404, {"error": "临时播放素材已失效"})
             if path == "/api/models":
-                with STUDIO.lock:
-                    return self.respond(200, STUDIO.library.list_models(STUDIO.model_record))
+                with self.server.studio.lock:
+                    return self.respond(200, self.server.studio.library.list_models(self.server.studio.model_record))
             if path == "/api/scene":
-                return self.respond(200, STUDIO.library.current_scene())
+                return self.respond(200, self.server.studio.library.current_scene())
             if path == "/api/scenes":
-                with STUDIO.lock:
-                    return self.respond(200, [{"id": key, **item} for key, item in reversed(STUDIO.library.presets.items())])
+                with self.server.studio.lock:
+                    return self.respond(200, [{"id": key, **item} for key, item in reversed(self.server.studio.library.presets.items())])
             if path.startswith("/api/desk-preview/"):
                 _, _, _, kind, item_id = path.split("/")
-                return self.respond(200, STUDIO.library.preview(kind, item_id).read_bytes(), "image/webp")
+                return self.respond(200, self.server.studio.library.preview(kind, item_id).read_bytes(), "image/webp")
             if path.startswith("/api/scene-media/"):
-                file = STUDIO.library.media(path.rsplit("/", 1)[-1])
+                file = self.server.studio.library.media(path.rsplit("/", 1)[-1])
                 if file is None:
                     return self.respond(404, {"error": "壁纸素材已失效"})
                 mime = next(kind for kind, extension in MEDIA_TYPES.items() if file.suffix[1:] == extension)
@@ -920,6 +1209,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", mime)
                     self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
                     self.send_header("X-Content-Type-Options", "nosniff")
+                    if mime == "text/html":
+                        self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; "
+                                         "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:")
                     self.end_headers()
                     while chunk := stream.read(256 * 1024):
                         self.wfile.write(chunk)
@@ -927,27 +1219,27 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/mode":
                 return self.respond(200, {"standalone": True})
             if path.startswith("/api/catalog/"):
-                return self.respond(200, STUDIO.page_catalog(path.rsplit("/", 1)[1]))
+                return self.respond(200, self.server.studio.page_catalog(path.rsplit("/", 1)[1]))
             if path.startswith("/api/thumbnail/"):
                 _, _, _, role_id, costume_id = path.split("/")
                 return self.respond(
                     200,
-                    STUDIO.thumbnail_path(role_id, int(costume_id)).read_bytes(),
+                    self.server.studio.thumbnail_path(role_id, int(costume_id)).read_bytes(),
                     "image/webp",
                 )
             if path == "/api/events":
-                return self.events(STUDIO)
+                return self.events(self.server.studio)
             if path.startswith("/api/preview/"):
                 _, _, _, role_id, costume_id = path.split("/")
-                return self.respond(200, STUDIO.preview(role_id, int(costume_id)))
+                return self.respond(200, self.server.studio.preview(role_id, int(costume_id)))
             if path.startswith("/assets/"):
                 _, _, role_id, relative = path.split("/", 3)
-                with STUDIO.lock:
-                    if STUDIO.plain_preview is None and not role_package.preview_asset(relative):
+                with self.server.studio.lock:
+                    if self.server.studio.plain_preview is None and not role_package.preview_asset(relative):
                         raise ValueError("资源不存在")
-                    if STUDIO.folder_assets is not None and relative not in STUDIO.folder_assets:
+                    if self.server.studio.folder_assets is not None and relative not in self.server.studio.folder_assets:
                         raise ValueError("资源不存在")
-                    root = STUDIO.root(role_id)
+                    root = self.server.studio.root(role_id)
                     file = (root / relative).resolve()
                     if not file.is_relative_to(root) or not file.is_file():
                         raise ValueError("资源不存在")
@@ -982,13 +1274,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         try:
-            while True:
+            while not studio.closed:
                 with studio.changed:
                     pending = [
                         event for event in studio.events if event["id"] > sequence
                     ]
                     if not pending:
                         studio.changed.wait(timeout=15)
+                if studio.closed:
+                    return
                 if not pending:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
@@ -1015,8 +1309,8 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if self.headers.get("X-Studio-Request") != "1" or origin not in (
             None,
-            f"http://127.0.0.1:{PORT}",
-            f"http://localhost:{PORT}",
+            f"http://127.0.0.1:{self.server.server_port}",
+            f"http://localhost:{self.server.server_port}",
         ):
             return self.respond(403, {"error": "请求来源无效"})
         try:
@@ -1024,14 +1318,61 @@ class Handler(BaseHTTPRequestHandler):
             if length < 0:
                 self.close_connection = True
                 raise ValueError("请求长度无效")
-            if path == "/api/import":
-                self.close_connection = True
-                try:
-                    STUDIO.import_role(self.rfile, length)
-                except (zipfile.BadZipFile, NotImplementedError, RuntimeError, AttributeError, IndexError,
-                        KeyError, TypeError, json.JSONDecodeError) as error:
-                    raise ValueError("无法读取角色 ZIP，请重新下载角色包") from error
-                return self.respond(200, {"imported": True})
+            if path == "/api/exapi-config":
+                if not self.server.primary or not self.authorized_host(origin) or not 0 < length <= 4096:
+                    return self.respond(403, {"error": "请求来源无效"})
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError("配置无效")
+                displays = data.get("displays")
+                if isinstance(displays, list) and len(displays) <= 32 and all(type(item) is int for item in displays):
+                    self.server.exapi.screens = displays
+                if type(data.get("enabled")) is bool:
+                    self.server.exapi.configure(data["enabled"])
+                    self.server.studio.emit("desktop")
+                    with self.server.studio.lock:
+                        for _, panel, _ in self.server.wallpapers.values():
+                            panel.studio.emit("desktop")
+                return self.respond(200, {"port": self.server.exapi.port})
+            if path in {"/api/exapi-click", "/api/exapi-choice"}:
+                bridge = self.server.exapi
+                if not bridge or not bridge.port or not 0 < length <= 4096:
+                    return self.respond(403, {"error": "ExAPI 未启用"})
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError("模型事件无效")
+                if path.endswith("click"):
+                    bridge.notify({"type": 0, "id": self.server.slot_id, "modelId": str(data.get("modelId", ""))[:150],
+                                   "hitArea": str(data.get("hitArea", ""))[:150]})
+                elif type(data.get("choice")) is int:
+                    token = data.get("token")
+                    if isinstance(token, str):
+                        bridge.choose(self.server.studio, token, data["choice"])
+                return self.respond(200, {"ok": True})
+            if path.startswith("/api/workshop-variables/"):
+                if not 0 < length <= 64 * 1024:
+                    raise ValueError("模型变量无效")
+                data = json.loads(self.rfile.read(length))
+                record = path.removeprefix("/api/workshop-variables/")
+                studio = self.server.variable_studio
+                with studio.lock:
+                    if record == self.server.studio.model_record and record in studio.library.history:
+                        studio.library.update_workshop_variables(record, data["scope"], data["changes"])
+                return self.respond(200, {"ok": True})
+            if path in {"/api/wallpaper-create", "/api/wallpaper-remove"}:
+                if not self.server.primary or not self.authorized_host(origin):
+                    return self.respond(403, {"error": "请求来源无效"})
+                if not 0 < length <= 65536:
+                    raise ValueError("屏幕壁纸配置无效")
+                data = json.loads(self.rfile.read(length))
+                if path == "/api/wallpaper-create":
+                    if type(data.get("display")) is not int:
+                        raise ValueError("显示器编号无效")
+                    result = self.server.open_wallpaper(data["display"], data.get("layers"))
+                else:
+                    self.server.close_wallpaper(data["id"])
+                    result = {"closed": True}
+                return self.respond(200, result)
             if path == "/api/import-folder":
                 self.close_connection = True
                 token = os.environ.get("BANDORILOVE_ROLE_IMPORT_TOKEN", "")
@@ -1043,7 +1384,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("模型文件路径无效")
                 try:
                     entry = json.loads(self.rfile.read(length))["entry"]
-                    STUDIO.import_selected_model(Path(entry))
+                    entry = Path(entry)
+                    if entry.suffix.lower() not in {".wpk", ".lpk", ".json"}:
+                        raise ValueError("请选择 WPK、LPK 或模型 JSON")
+                    self.server.studio.import_selected_model(entry)
                 except (zipfile.BadZipFile, NotImplementedError, RuntimeError, AttributeError, IndexError,
                         KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
                     raise ValueError("无法读取模型文件，或模型包与其配置不匹配") from error
@@ -1063,20 +1407,55 @@ class Handler(BaseHTTPRequestHandler):
                 state = json.loads(self.rfile.read(length))
                 if not isinstance(state, dict):
                     raise ValueError("桌面状态无效")
-                with STUDIO.lock:
-                    return self.respond(200, STUDIO.desktop_state(state))
+                with self.server.studio.lock:
+                    return self.respond(200, self.server.studio.desktop_state(state))
             if path == "/api/scene-media":
+                if not self.server.primary:
+                    return self.respond(403, {"error": "请在控制台编辑壁纸"})
                 self.close_connection = True
-                media = STUDIO.library.add_media(self.rfile, length, self.headers.get("Content-Type", ""))
+                media = self.server.studio.library.add_media(self.rfile, length, self.headers.get("Content-Type", ""))
                 return self.respond(200, {"media": media})
+            if path == "/api/slots":
+                if not self.server.primary or not 0 < length <= 4096:
+                    raise ValueError("请在控制台管理模型槽")
+                data = json.loads(self.rfile.read(length))
+                slot = data["slot"]
+                if "model" in data:
+                    model = data["model"]
+                    with self.server.studio.lock:
+                        record = self.server.studio.library.history[model] if model is not None else None
+                    self.server.set_slot(slot, Path(record["source"]) if record else None, model)
+                else:
+                    self.server.position_slot(slot, data["placement"])
+                return self.respond(200, self.server.model_slots())
             if path == "/api/model-restore":
                 if length > 1024 or not self.authorized_host(origin):
                     return self.respond(403, {"error": "请求来源无效"})
                 self.close_connection = True
-                source = STUDIO.library.history.get(STUDIO.saved.get("sourceModel"))
+                source = self.server.studio.library.history.get(self.server.studio.saved.get("sourceModel"))
                 if source:
-                    STUDIO.import_selected_model(Path(source["source"]))
+                    self.server.studio.import_selected_model(Path(source["source"]))
                 return self.respond(200, {"restored": bool(source)})
+            if path == "/api/workshop-export":
+                if not 0 < length <= 32768 or not self.authorized_host(origin):
+                    return self.respond(403, {"error": "请求来源无效"})
+                data = json.loads(self.rfile.read(length))
+                with self.server.studio.lock:
+                    catalog = self.server.studio.catalogs.get(self.server.studio.current) or {}
+                    record = self.server.studio.library.history.get(self.server.studio.model_record)
+                    if not record or not catalog.get("viewerPackage") or catalog.get("sourceModelJson"):
+                        raise ValueError("请先打开 WPK 或 LPK")
+                    source = Path(record["source"])
+                target = Path(data["target"])
+                include = data["includeConfig"]
+                expected = ".wpk" if catalog.get("workshopPackage") else ".lpk"
+                if not target.is_absolute() or type(include) is not bool or target.suffix.lower() != expected:
+                    raise ValueError("工坊导出参数无效")
+                if expected == ".wpk":
+                    viewer_package.write_workshop_export(source, target, include)
+                else:
+                    viewer_package.write_lpk_export(source, target, include)
+                return self.respond(200, {"saved": True})
             if path in {"/api/model-history", "/api/model-preview", "/api/scene", "/api/scene-save", "/api/scene-remove"}:
                 if not 0 < length <= 1_500_000:
                     raise ValueError("请求过大")
@@ -1084,34 +1463,37 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(data, dict):
                     raise ValueError("请求格式无效")
                 return self.respond(200, self.update_library(path, data))
-            if not STUDIO.current:
-                return self.respond(400, {"error": "请先导入角色包"})
             if length > (1500000 if path == "/api/thumbnail" else 65536):
                 self.close_connection = True
                 raise ValueError("请求过大")
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError("请求格式无效")
-            with STUDIO.lock:
-                if STUDIO.plain_preview is not None and path in (
+            with self.server.studio.lock:
+                if path == "/api/preference" and data.get("key") == "workshopBirthday":
+                    return self.respond(200, self.server.studio.preference("workshopBirthday", data["value"]))
+                if not self.server.studio.current:
+                    return self.respond(400, {"error": "请先导入角色包"})
+                catalog = self.server.studio.catalog()
+                if catalog.get("renderOnly") and path in (
                     "/api/select", "/api/operate", "/api/favorite", "/api/stop", "/api/reset",
                     "/api/performance/save", "/api/performance/touch",
                 ):
                     raise ValueError("普通 Live2D 模型仅支持预览和独立桌宠")
                 if path == "/api/select":
-                    result = STUDIO.select(data["role"], data.get("costume"))
+                    result = self.server.studio.select(data["role"], data.get("costume"))
                 elif path == "/api/favorite":
-                    result = STUDIO.favorite(data["flag"], bool(data["enabled"]))
+                    result = self.server.studio.favorite(data["flag"], bool(data["enabled"]))
                 elif path == "/api/preference":
-                    if STUDIO.plain_preview is not None and data["key"] not in {"thirdPartyMenuEnabled", "captions"}:
+                    if catalog.get("renderOnly") and data["key"] not in {"thirdPartyMenuEnabled", "captions"}:
                         raise ValueError("此设置仅用于角色发行包")
-                    result = STUDIO.preference(data["key"], data["value"])
+                    result = self.server.studio.preference(data["key"], data["value"])
                 elif path == "/api/performance/save":
-                    result = STUDIO.save_performance(data["role"], data["costume"], data["preset"], data["group"])
+                    result = self.server.studio.save_performance(data["role"], data["costume"], data["preset"], data["group"])
                 elif path == "/api/performance/touch":
-                    result = STUDIO.touch_performance(data["role"], data["costume"])
+                    result = self.server.studio.touch_performance(data["role"], data["costume"])
                 elif path == "/api/operate":
-                    result = STUDIO.operate(
+                    result = self.server.studio.operate(
                         data["kind"],
                         data.get("id"),
                         bool(data.get("loop")),
@@ -1120,14 +1502,14 @@ class Handler(BaseHTTPRequestHandler):
                         data.get("direction"),
                     )
                 elif path == "/api/stop":
-                    STUDIO.stop(data["kind"])
-                    result = STUDIO.snapshot()
+                    self.server.studio.stop(data["kind"])
+                    result = self.server.studio.snapshot()
                 elif path == "/api/thumbnail":
-                    result = STUDIO.save_thumbnail(
+                    result = self.server.studio.save_thumbnail(
                         data["role"], int(data["costume"]), data["image"]
                     )
                 elif path == "/api/reset":
-                    result = STUDIO.reset()
+                    result = self.server.studio.reset()
                 else:
                     return self.respond(404, {"error": "操作不存在"})
             self.respond(200, result)
@@ -1139,38 +1521,41 @@ class Handler(BaseHTTPRequestHandler):
         return origin is None and token and secrets.compare_digest(self.headers.get("Authorization", ""), f"Bearer {token}")
 
     def update_library(self, path, data):
-        library = STUDIO.library
+        library = self.server.studio.library
         if path == "/api/model-history" and not data.get("remove"):
-            with STUDIO.lock:
+            with self.server.studio.lock:
                 record = library.history.get(data.get("id"))
             if not record or not Path(record["source"]).is_file():
                 raise ValueError("模型文件已移动或删除，请重新导入")
-            STUDIO.import_selected_model(Path(record["source"]))
-            return STUDIO.snapshot()
-        with STUDIO.lock:
+            self.server.studio.import_selected_model(Path(record["source"]))
+            return self.server.studio.snapshot()
+        with self.server.studio.lock:
             if path == "/api/model-history":
                 item = data.get("id")
                 library.remove_model(item)
-                if STUDIO.saved.get("sourceModel") == item:
-                    STUDIO.saved.pop("sourceModel")
-                    STUDIO.save()
+                if self.server.studio.saved.get("sourceModel") == item:
+                    self.server.studio.saved.pop("sourceModel")
+                    self.server.studio.save()
                 return {"removed": True}
             if path == "/api/model-preview":
                 item = data.get("id")
-                if item == STUDIO.model_record and item in library.history:
+                if item == self.server.studio.model_record and item in library.history:
                     library.save_preview("model", item, data.get("image"))
                 return {"saved": True}
             if path == "/api/scene":
+                if not self.server.primary:
+                    raise ValueError("请在控制台编辑壁纸")
                 value = library.save_scene(data.get("layers"))
-                STUDIO.emit("scene", value)
+                self.server.studio.emit("scene", value)
                 return value
             if path == "/api/scene-save":
-                return {"id": library.save_preset(data.get("name"), data.get("layers"), STUDIO.model_record, data.get("image"))}
+                return {"id": library.save_preset(data.get("name"), data.get("layers"), self.server.studio.model_record, data.get("image"))}
             return {"removed": library.remove_scene(data.get("id"))}
 
 
 
 if __name__ == "__main__":
+    from exapi import ExApi
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--panel-dir", type=Path)
@@ -1179,7 +1564,7 @@ if __name__ == "__main__":
         HERE = args.panel_dir.resolve()
         if "BANDORILOVE_WEB_DIR" not in os.environ:
             WEB = HERE / "web"
-    STUDIO = Studio()
+    studio = Studio()
     endpoint = HERE / ".local/endpoint.json"
     try:
         previous = read(endpoint).get("port", 0)
@@ -1187,10 +1572,19 @@ if __name__ == "__main__":
     except (OSError, ValueError, AttributeError):
         previous = 0
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", previous), Handler)
+        server = PanelServer(previous, studio, primary=True)
     except OSError:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = PanelServer(0, studio, primary=True)
     PORT = server.server_port
     atomic_write(endpoint, {"port": PORT, "pid": os.getpid(), "startup": os.environ.get("BANDORILOVE_STARTUP", "")})
     with server:
-        server.serve_forever()
+        server.exapi = ExApi(server)
+        studio.exapi = server.exapi
+        try:
+            threading.Thread(target=server.restore_slots, daemon=True).start()
+            server.serve_forever()
+        finally:
+            server.exapi.configure(False)
+            for identifier in tuple(server.wallpapers):
+                server.close_wallpaper(identifier)
+            server.close_slots()

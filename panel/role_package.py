@@ -109,7 +109,11 @@ def is_indexed_folder(root):
     return any((root / name).is_file() for name in ("Preview/library.json", "ControlPanel/library.json"))
 
 
-def inspect_plain_model(entry):
+def plain_model_identity(file):
+    return "model-" + hashlib.sha256(str(file.resolve()).casefold().encode()).hexdigest()[:20]
+
+
+def inspect_plain_model(entry, *, identity=None):
     if not entry.is_absolute() or entry.suffix.lower() != ".json":
         raise ValueError("请选择 Live2D 模型 JSON")
     root = entry.parent.resolve()
@@ -119,17 +123,18 @@ def inspect_plain_model(entry):
     source = json.loads(file.read_bytes())
     if not isinstance(source, dict):
         raise ValueError("Live2D 模型 JSON 格式无效")
-    modern = "FileReferences" in source or entry.name.lower().endswith(".model3.json")
+    spine = source.get("type") == 9
+    modern = not spine and ("FileReferences" in source or entry.name.lower().endswith(".model3.json"))
     refs = source.get("FileReferences") if modern else source
     if not isinstance(refs, dict):
         raise ValueError("模型 JSON 缺少 Live2D 文件引用")
     reference = "Moc" if modern else "model"
     textures_key = "Textures" if modern else "textures"
     textures = refs.get(textures_key)
-    if not refs.get(reference) or not isinstance(textures, list) or not textures:
+    if not spine and (not refs.get(reference) or not isinstance(textures, list) or not textures):
         raise ValueError("请选择包含模型和贴图引用的 Live2D JSON")
 
-    identity = "model-" + hashlib.sha256(str(file).casefold().encode()).hexdigest()[:20]
+    identity = identity or plain_model_identity(file)
     assets = set()
     size = 0
 
@@ -149,19 +154,28 @@ def inspect_plain_model(entry):
             assets.add(value)
         return "/assets/" + identity + "/" + quote(value, safe="/")
 
-    model_refs = {
-        reference: resource(refs[reference], {".moc3"} if modern else {".moc"}),
-        textures_key: [resource(texture, {".png", ".jpg", ".jpeg", ".webp"}) for texture in textures],
-    }
-    for key in (("Physics", "Pose") if modern else ("physics", "pose")):
-        if refs.get(key):
-            model_refs[key] = resource(refs[key], {".json"})
-    preview = {"Version": 3, "FileReferences": model_refs} if modern else model_refs
+    image_extensions = {".png", ".jpg", ".jpeg", ".webp"}
+    if spine:
+        from viewer_package import spine_atlases
+        preview = {"type": 9, "skeleton": resource(refs.get("skeleton"), {".json", ".skel"}),
+                   "atlases": spine_atlases(refs.get("atlases"), lambda file, kind: resource(
+                       file, {".atlas"} if kind == "atlas" else image_extensions))}
+    else:
+        model_refs = {
+            reference: resource(refs[reference], {".moc3"} if modern else {".moc"}),
+            textures_key: [resource(texture, image_extensions) for texture in textures],
+        }
+        for key in (("Physics", "Pose") if modern else ("physics", "pose")):
+            if refs.get(key):
+                model_refs[key] = resource(refs[key], {".json"})
+        preview = {"Version": 3, "FileReferences": model_refs} if modern else model_refs
     name = re.sub(r"(?:\.model3?)?\.json$", "", entry.name, flags=re.IGNORECASE)
-    role = {"id": identity, "name": name.strip() or entry.stem, "game": "Live2D",
+    role = {"id": identity, "name": name.strip() or entry.stem, "game": "Spine" if spine else "Live2D",
             "group": "", "entry": entry.name, "directory": ".", "renderOnly": True}
     costume = {"id": 1, "name": role["name"], "file": entry.name, "cubism3": modern,
                "actions": [], "expressions": [], "hitRegions": {}}
+    if spine:
+        costume["spine"] = True
     catalog = {**role, "costumes": [costume], "voices": []}
     return root, role, catalog, frozenset(assets), preview
 
@@ -181,7 +195,7 @@ def extract(archive_path, destination):
             members[entry.filename] = entry
         manifests = [name for name in members if name.split("/")[-1] == "manifest.json" and name.count("/") <= 1]
         if len(manifests) != 1:
-            raise ValueError("ZIP 仅支持 BandoriLove 单角色发行包。第三方 ZIP 请解压后选择模型 JSON。")
+            raise ValueError("ZIP 仅支持 单角色发行包。第三方 ZIP 请解压后选择模型 JSON。")
         manifest_name = manifests[0]
         prefix = manifest_name.removesuffix("manifest.json")
 

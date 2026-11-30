@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 internal static class PetWindow
@@ -12,6 +13,10 @@ internal static class PetWindow
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder title, int limit);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -20,7 +25,7 @@ internal static class PetWindow
     private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 
     private const uint NoSize = 0x01, NoMove = 0x02, NoZOrder = 0x04, NoActivate = 0x10, NoOwnerZOrder = 0x200;
-    private const uint NextWindow = 2;
+    private const uint NextWindow = 2, PreviousWindow = 3;
     private const int ExtendedStyle = -20, TopmostStyle = 0x08;
     private static readonly IntPtr Topmost = new IntPtr(-1), NotTopmost = new IntPtr(-2), Bottom = new IntPtr(1);
 
@@ -53,6 +58,18 @@ internal static class PetWindow
 
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--list")
+        {
+            Console.OutputEncoding = new UTF8Encoding(false);
+            var title = new StringBuilder(512);
+            for (IntPtr item = GetTopWindow(IntPtr.Zero); item != IntPtr.Zero; item = GetWindow(item, NextWindow))
+            {
+                uint process;
+                if (!IsWindowVisible(item) || GetWindowThreadProcessId(item, out process) == 0 || GetWindowText(item, title, title.Capacity) == 0) continue;
+                Console.WriteLine(item.ToInt64() + "\t" + process + "\t" + title.ToString().Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' '));
+            }
+            return 0;
+        }
         long handle;
         uint parent, owner;
         if (args.Length != 2 || !long.TryParse(args[0], out handle) || !uint.TryParse(args[1], out parent)) return 2;
@@ -67,14 +84,17 @@ internal static class PetWindow
             commands.CompleteAdding();
         }) { IsBackground = true }.Start();
         bool homeOnly = false, hiddenForHome = false;
+        IntPtr attached = IntPtr.Zero;
+        uint attachedProcess = 0;
         while (!commands.IsCompleted && GetWindowThreadProcessId(window, out owner) != 0 && owner == parent)
         {
             string input;
-            if (commands.TryTake(out input, homeOnly ? 60 : 250))
+            if (commands.TryTake(out input, homeOnly || attached != IntPtr.Zero ? 60 : 250))
             {
                 if (input == "top" || input == "bottom" || input == "home")
                 {
                     homeOnly = input == "home";
+                    attached = IntPtr.Zero;
                     ChooseLayer(window, input != "bottom");
                     if (!homeOnly && hiddenForHome) { ShowWindow(window, 4); hiddenForHome = false; Console.WriteLine("visible 1"); }
                 }
@@ -82,16 +102,40 @@ internal static class PetWindow
                 {
                     string[] fields = input.Split(' ');
                     int x, y;
+                    long target;
                     const uint flags = NoActivate | NoZOrder | NoOwnerZOrder;
-                    if (fields.Length == 3 && fields[0] == "move" &&
+                    if (fields.Length == 3 && fields[0] == "attach" && long.TryParse(fields[1], out target) && uint.TryParse(fields[2], out attachedProcess))
+                    {
+                        attached = new IntPtr(target);
+                        homeOnly = false;
+                        SetWindowPos(window, NotTopmost, 0, 0, 0, 0, NoSize | NoMove | NoActivate | NoOwnerZOrder);
+                    }
+                    else if (fields.Length == 3 && fields[0] == "move" && attached == IntPtr.Zero &&
                         int.TryParse(fields[1], out x) && int.TryParse(fields[2], out y))
                         SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, flags | NoSize);
                 }
             }
-            if (!homeOnly) continue;
+            if (!homeOnly && attached == IntPtr.Zero) continue;
             IntPtr foreground = GetForegroundWindow();
             bool home = foreground == GetShellWindow() ||
                 (foreground != IntPtr.Zero && FindWindowEx(foreground, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero);
+            if (attached != IntPtr.Zero)
+            {
+                Rect target, pet;
+                uint currentProcess;
+                home = GetWindowThreadProcessId(attached, out currentProcess) != 0
+                       && currentProcess == attachedProcess && IsWindowVisible(attached) && !IsIconic(attached);
+                if (home && GetWindowRect(attached, out target) && GetWindowRect(window, out pet))
+                {
+                    IntPtr before = GetWindow(attached, PreviousWindow);
+                    uint flags = NoActivate | NoSize | NoOwnerZOrder;
+                    if (before == window) flags |= NoZOrder;
+                    else if (before != IntPtr.Zero && (GetWindowLong(before, ExtendedStyle) & TopmostStyle) != 0 &&
+                             (GetWindowLong(attached, ExtendedStyle) & TopmostStyle) == 0) before = NotTopmost;
+                    SetWindowPos(window, before, Math.Max(target.Left, target.Right - (pet.Right - pet.Left)),
+                        Math.Max(target.Top, target.Bottom - (pet.Bottom - pet.Top)), 0, 0, flags);
+                }
+            }
             if (home && hiddenForHome) { ShowWindow(window, 4); hiddenForHome = false; Console.WriteLine("visible 1"); }
             else if (!home && IsWindowVisible(window)) { ShowWindow(window, 0); hiddenForHome = true; Console.WriteLine("visible 0"); }
         }

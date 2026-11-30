@@ -4,6 +4,9 @@ param(
     [Parameter(Mandatory = $true)][string]$InnoSetupCompiler,
     [string]$PanelSource = "",
     [string]$PyInstallerModules = "",
+    [string]$WebSocketModules = "",
+    [string]$Live2DRuntime = $env:LOVEPET_LIVE2D_RUNTIME,
+    [string]$SpineRuntime = $env:LUVPET_SPINE_RUNTIME,
     [string]$SignTool,
     [string]$CodeSigningThumbprint,
     [string]$CodeSigningTimestampUrl = 'http://timestamp.digicert.com'
@@ -36,7 +39,9 @@ if ($SignTool -or $CodeSigningThumbprint) {
     if ($CodeSigningTimestampUrl -notmatch '^https?://\S+$') { throw 'Pass a valid RFC 3161 timestamp URL.' }
     $signOptions = @('/sha1', $CodeSigningThumbprint, '/fd', 'SHA256', '/tr', $CodeSigningTimestampUrl, '/td', 'SHA256')
 }
-if ($PyInstallerModules) { $env:PYTHONPATH = (Resolve-Path -LiteralPath $PyInstallerModules).Path }
+$modulePaths = @($PyInstallerModules, $WebSocketModules) | Where-Object { $_ } |
+    ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
+if ($modulePaths) { $env:PYTHONPATH = $modulePaths -join [IO.Path]::PathSeparator }
 $env:PYINSTALLER_CONFIG_DIR = Join-Path $build "pyinstaller-cache"
 New-Item -ItemType Directory -Path $build,$dist,$stage -Force | Out-Null
 if (Test-Path -LiteralPath (Join-Path $stage "resources/app")) { throw "Use a fresh build/player directory." }
@@ -68,9 +73,34 @@ $automation = foreach ($module in @('WindowsBase', 'UIAutomationTypes', 'UIAutom
 & $compiler /nologo /target:exe /platform:x64 /optimize+ @automation "/win32manifest:$(Join-Path $root 'desktop/WallpaperHost.manifest')" "/out:$(Join-Path $backend 'WallpaperHost.exe')" (Join-Path $root 'desktop/WallpaperHost.cs')
 if ($LASTEXITCODE) { throw "Native wallpaper host build failed" }
 Copy-Item -Path (Join-Path $panel "web"),(Join-Path $panel "ControlPanel.ico"),(Join-Path $panel "THIRD_PARTY_NOTICES.txt") -Destination $backend -Recurse
-foreach ($runtime in @("live2d.min.js","live2dcubismcore.min.js")) {
-    $bundledRuntime = Join-Path $backend "web/vendor/$runtime"
-    if (Test-Path -LiteralPath $bundledRuntime) { Remove-Item -LiteralPath $bundledRuntime }
+if (!$Live2DRuntime) { throw "Pass -Live2DRuntime or set LOVEPET_LIVE2D_RUNTIME to the directory with both Live2D runtimes." }
+$runtimeHashes = @{
+    'live2d.min.js' = 'e4ea1f18bdd44b65394ffd5a1bab16982e88757d45134d1bd0737c8a6b3ddd08'
+    'live2dcubismcore.min.js' = '913e10e881aa7abec8e65bbb8c2540db3fe9acf987c7537befa521f8a7f51009'
+}
+foreach ($name in $runtimeHashes.Keys) {
+    $script = Join-Path $Live2DRuntime $name
+    if (!(Test-Path -LiteralPath $script -PathType Leaf) -or (Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne $runtimeHashes[$name]) {
+        throw "Missing or unsupported Live2D runtime: $script"
+    }
+    Copy-Item -LiteralPath $script -Destination (Join-Path $backend "web/vendor/$name")
+}
+if ($SpineRuntime) {
+    $spineName = 'pixi-spine.js'
+    $spineHash = '76F45EDF421C8BB408EC1BE94338862E069E1E7F57CD20628DC60F6E5D009426'
+    if (!(Test-Path -LiteralPath (Join-Path $SpineRuntime $spineName) -PathType Leaf)) {
+        $spineName = 'pixi-spine-3.8.js'
+        $spineHash = '60C6A0F32D6B391015C2FFF0C112C89AB3823AA495D79483FEE59BCF2035F3EF'
+    }
+    $script = Join-Path $SpineRuntime $spineName
+    $notice = Join-Path $SpineRuntime 'SPINE-LICENSE'
+    if (!(Test-Path -LiteralPath $notice -PathType Leaf) -or !(Test-Path -LiteralPath $script -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne $spineHash) {
+        throw 'Pass pixi-spine 4.0.6 (or @pixi-spine/all-3.8 4.0.6) with its SPINE-LICENSE.'
+    }
+    $spineDestination = (Join-Path $backend 'web/vendor')
+    Copy-Item -LiteralPath $script -Destination (Join-Path $spineDestination 'pixi-spine.js') -Force
+    Copy-Item -LiteralPath $notice -Destination $spineDestination -Force
 }
 python -m PyInstaller --noconfirm --onefile --windowed --icon $icon --name ControlPanel --distpath $backend --workpath (Join-Path $build "backend-work") --specpath $build (Join-Path $panel "server.py")
 if ($LASTEXITCODE) { throw "Control Panel build failed" }
@@ -85,11 +115,11 @@ if ($signOptions.Count) {
         if ($LASTEXITCODE) { throw "Public trust verification failed for $executable" }
     }
     $installerArgs += '/DCodeSigning'
-    $installerArgs += ('/SBandoriLove=$q{0}$q sign {1} $f' -f $SignTool, ($signOptions -join ' '))
+    $installerArgs += ('/SLuvPet=$q{0}$q sign {1} $f' -f $SignTool, ($signOptions -join ' '))
 }
 & $installerCompiler @installerArgs (Join-Path $root "installer.iss")
 if ($LASTEXITCODE) { throw "Installer build failed" }
-$installer = Join-Path $dist 'BandoriLovePet-Setup.exe'
+$installer = Join-Path $dist 'LuvPet-Setup.exe'
 if ($signOptions.Count) {
     & $SignTool verify /pa $installer
     if ($LASTEXITCODE) { throw 'Public trust verification failed for the installer.' }

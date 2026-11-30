@@ -1,10 +1,12 @@
-const { app, BrowserWindow, Tray, ipcMain, screen, dialog, nativeImage } = require("electron");
-const { spawn } = require("node:child_process");
+const { app, BrowserWindow, Tray, ipcMain, screen, dialog, nativeImage, shell } = require("electron");
+const { spawn, execFile } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { createInterface } = require("node:readline");
 const { readFileSync, writeFileSync, mkdirSync } = require("node:fs");
 const { setTimeout: delay } = require("node:timers/promises");
 const path = require("node:path");
+const os = require("node:os");
+const { createWorkshop } = require("./workshop.cjs");
 const appName = app.getName();
 
 const home = path.join(process.env.LOCALAPPDATA || app.getPath("appData"), "BandoriLovePet");
@@ -16,12 +18,14 @@ const roleImportToken = randomBytes(32).toString("hex");
 mkdirSync(home, { recursive: true });
 app.setPath("userData", path.join(home, "chromium"));
 app.setAppUserModelId("BandoriLovePet.Standalone");
-let manager, pet, petWindowProcess, tray, backend, ownPort, wallpaper, wallpaperProcess;
-let trayMenu, petScene, petDrag, saveBoundsTimer;
+let manager, pet, petWindowProcess, tray, backend, ownPort;
+const wallpapers = new Map(), wallpaperWindows = new Set(), wallpaperOperations = new Map();
+let trayMenu, petScene, petDrag, saveBoundsTimer, attachedWindow, quickButton;
 let quitting = false;
 let preferences = {};
 try { preferences = JSON.parse(readFileSync(statusFile, "utf8")); } catch { /* First launch. */ }
 preferences.layer ||= preferences.onTop === false ? "bottom" : "top";
+if (preferences.layer === "window") preferences.layer = "top";
 
 const base = (port) => `http://127.0.0.1:${port}`;
 const defaultPetHeight = 470;
@@ -81,18 +85,38 @@ function windowCommand(command) {
 function applyPetLayer() {
   if (!pet) return;
   pet.setAlwaysOnTop(preferences.layer === "top", "screen-saver");
-  windowCommand(preferences.layer);
+  windowCommand(preferences.layer === "window" && attachedWindow
+    ? `attach ${attachedWindow.id} ${attachedWindow.pid}` : preferences.layer);
+}
+
+function availableWindows() {
+  return new Promise((resolve, reject) => {
+    execFile(path.join(bundled, "PetWindow.exe"), ["--list"], { windowsHide: true, timeout: 3000 }, (error, stdout) => {
+      if (error) return reject(error);
+      resolve(stdout.trim().split(/\r?\n/).map(line => {
+        const [id, pid, title] = line.split("\t");
+        return { id, pid: Number(pid), title };
+      }).filter(item => item.title && /^\d+$/.test(item.id) && item.pid !== process.pid));
+    });
+  });
 }
 
 function defaultPetBounds(area) {
   return { x: area.x + area.width - 365, y: area.y + area.height - 490, width: 350, height: defaultPetHeight };
 }
 
-function showPet() {
+function showPet(state) {
   if (pet && !pet.isDestroyed()) return;
   if (!pet || pet.isDestroyed()) {
     const primary = screen.getPrimaryDisplay();
     const { workArea: area } = primary;
+    const placementModel = state.modelRecord ?? state.role;
+    if (preferences.placementModel && preferences.placementModel !== placementModel) {
+      delete preferences.bounds;
+      delete preferences.rotation;
+    }
+    preferences.placementModel = placementModel;
+    save();
     const bounds = preferences.bounds ?? defaultPetBounds(area);
     const display = screen.getDisplayMatching(bounds);
     petScene = {
@@ -316,6 +340,26 @@ function showTrayMenu(bounds) {
   popup.loadFile(path.join(__dirname, "tray-menu.html")).catch(() => { if (!popup.isDestroyed()) popup.close(); });
 }
 
+function setQuickButton(enabled) {
+  if (!enabled) { quickButton?.close(); return; }
+  if (quickButton && !quickButton.isDestroyed()) return;
+  const { workArea } = screen.getPrimaryDisplay();
+  const saved = preferences.quickButtonPosition;
+  const position = saved && screen.getAllDisplays().some(({ workArea: area }) =>
+    saved.x >= area.x && saved.y >= area.y && saved.x + 54 <= area.x + area.width && saved.y + 54 <= area.y + area.height)
+    ? saved : { x: workArea.x + workArea.width - 68, y: workArea.y + workArea.height - 96 };
+  const button = new BrowserWindow({ ...position, width: 54, height: 54, show: false, transparent: true, frame: false,
+    skipTaskbar: true, hasShadow: false, resizable: false, alwaysOnTop: true, backgroundColor: "#00000000",
+    webPreferences: { preload: path.join(__dirname, "tray-preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false } });
+  quickButton = button;
+  button.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  button.webContents.on("will-navigate", event => event.preventDefault());
+  button.on("moved", () => { const [x, y] = button.getPosition(); preferences.quickButtonPosition = { x, y }; save(); });
+  button.on("closed", () => { if (quickButton === button) quickButton = null; });
+  button.once("ready-to-show", () => button.showInactive());
+  void button.loadFile(path.join(__dirname, "quick-button.html")).catch(() => button.close());
+}
+
 function panelState(port) {
   return fetch(base(port) + "/api/state", { signal: AbortSignal.timeout(1500) }).then((response) => {
     if (!response.ok) throw new Error("控制台尚未就绪");
@@ -323,76 +367,103 @@ function panelState(port) {
   });
 }
 
-function showWallpaper() {
-  if (wallpaper) return wallpaper.ready;
-  const display = screen.getPrimaryDisplay();
-  const win = new BrowserWindow({
-    ...display.bounds, show: false, frame: false, focusable: false, skipTaskbar: true, resizable: false,
-    backgroundColor: "#fbf5f9", opacity: 0, title: `${appName} 壁纸`, webPreferences: windowOptions,
+async function backendCommand(endpoint, data, port = ownPort, timeout = 25000) {
+  const response = await fetch(base(port) + "/api/" + endpoint, {
+    method: "POST", signal: AbortSignal.timeout(timeout),
+    headers: { "X-Studio-Request": "1", "Content-Type": "application/json", Authorization: `Bearer ${roleImportToken}` },
+    body: JSON.stringify(data),
   });
-  wallpaper = win;
-  guardNavigation(win, () => ownPort);
-  win.on("page-title-updated", (event) => event.preventDefault());
-  win.setIgnoreMouseEvents(true);
-  win.on("closed", () => {
-    if (wallpaper !== win) return;
-    wallpaper = null;
-    wallpaperProcess?.stdin.end();
-    wallpaperProcess = null;
-    void publishDesktopState();
-  });
-  win.webContents.on("render-process-gone", () => {
-    if (wallpaper === win && !quitting) win.webContents.reload();
-  });
-  win.ready = new Promise((resolve, reject) => {
-    win.resolveReady = resolve;
-    win.rejectReady = reject;
-    const timeout = setTimeout(() => reject(new Error("壁纸模型或素材加载超时")), 20000);
-    win.once("closed", () => reject(new Error("壁纸已关闭")));
-    win.loadURL(base(ownPort) + "/?wallpaper=1").catch(reject);
-    win.finishReady = () => clearTimeout(timeout);
-  }).catch((error) => {
-    if (!win.isDestroyed()) win.close();
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "本地服务无响应");
+  return result;
+}
+
+async function showWallpaper(display, layers) {
+  const session = await backendCommand("wallpaper-create", { display: display.id, layers });
+  let win;
+  try {
+    const target = screen.getAllDisplays().find(item => item.id === display.id);
+    if (!target || quitting) throw new Error("显示器已断开");
+    win = new BrowserWindow({
+      ...target.bounds, show: false, frame: false, focusable: false, skipTaskbar: true, resizable: false,
+      backgroundColor: "#fbf5f9", opacity: 0, title: `${appName} 壁纸`, webPreferences: windowOptions,
+    });
+    win.wallpaperSession = session;
+    win.displayId = target.id;
+    const url = base(session.port) + "/?wallpaper=1";
+    guardNavigation(win, () => session.port);
+    wallpaperWindows.add(win);
+    win.on("page-title-updated", (event) => event.preventDefault());
+    win.setIgnoreMouseEvents(true);
+    win.on("closed", () => {
+      if (wallpapers.get(win.displayId) === win) wallpapers.delete(win.displayId);
+      wallpaperWindows.delete(win);
+      win.host?.stdin.end();
+      if (!quitting) void backendCommand("wallpaper-remove", { id: session.id }).catch(console.error);
+      void publishDesktopState();
+    });
+    win.webContents.on("render-process-gone", () => { if (!quitting && !win.isDestroyed()) win.webContents.reload(); });
+    await new Promise((resolve, reject) => {
+      win.resolveReady = resolve;
+      win.rejectReady = reject;
+      const timeout = setTimeout(() => reject(new Error("壁纸模型或素材加载超时")), 20000);
+      const closed = () => reject(new Error("壁纸已关闭"));
+      win.once("closed", closed);
+      win.loadURL(url).catch(reject);
+      win.finishReady = () => { clearTimeout(timeout); win.removeListener("closed", closed); };
+    }).finally(() => win.finishReady());
+    const previous = wallpapers.get(target.id);
+    wallpapers.set(target.id, win);
+    previous?.close();
+    await publishDesktopState();
+    return true;
+  } catch (error) {
+    if (win && !win.isDestroyed()) win.close();
+    else if (!win) await backendCommand("wallpaper-remove", { id: session.id }).catch(console.error);
     throw error;
-  }).finally(() => win.finishReady());
-  return win.ready;
+  }
 }
 
-function wallpaperBounds() {
-  const display = screen.getPrimaryDisplay();
+function wallpaperDisplay() {
+  return screen.getAllDisplays().find(display => display.id === preferences.wallpaperDisplay) ?? screen.getPrimaryDisplay();
+}
+
+function wallpaperBounds(display) {
   const { x, y } = screen.dipToScreenPoint(display.bounds);
-  const width = Math.round(display.bounds.width * display.scaleFactor);
-  const height = Math.round(display.bounds.height * display.scaleFactor);
-  return { x, y, width, height };
+  return { x, y, width: Math.round(display.bounds.width * display.scaleFactor), height: Math.round(display.bounds.height * display.scaleFactor) };
 }
 
-function fitWallpaperDisplay() {
-  if (!wallpaper?.attached || !wallpaperProcess?.stdin.writable) return;
-  const { x, y, width, height } = wallpaper.deviceBounds = wallpaperBounds();
-  wallpaperProcess.stdin.write(`bounds ${x} ${y} ${width} ${height}\n`);
+function fitWallpaperDisplay(win) {
+  const display = screen.getAllDisplays().find(item => item.id === win.displayId);
+  if (!display) { win.close(); return; }
+  if (!win.attached || !win.host?.stdin.writable) return;
+  const { x, y, width, height } = win.deviceBounds = wallpaperBounds(display);
+  win.host.stdin.write(`bounds ${x} ${y} ${width} ${height}\n`);
 }
 
 function attachWallpaper(win) {
-  if (win !== wallpaper || wallpaperProcess) return;
-  const { x, y, width, height } = win.deviceBounds = wallpaperBounds();
+  if (!wallpaperWindows.has(win) || win.host) return;
+  const display = screen.getAllDisplays().find(item => item.id === win.displayId);
+  if (!display) { win.rejectReady(new Error("显示器已断开")); return; }
+  const { x, y, width, height } = win.deviceBounds = wallpaperBounds(display);
   win.showInactive();
   const host = spawn(path.join(bundled, "WallpaperHost.exe"), [
     win.getNativeWindowHandle().readBigUInt64LE().toString(), process.pid, x, y, width, height,
   ].map(String), { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
-  wallpaperProcess = host;
+  win.host = host;
   host.stdin.on("error", () => {});
   host.on("error", () => win.rejectReady(new Error("无法启动 Windows 壁纸服务")));
   host.on("close", () => {
-    if (win !== wallpaper) return;
+    if (!wallpaperWindows.has(win)) return;
     win.rejectReady(new Error("无法挂载到 Windows 桌面图标下方"));
     if (!win.isDestroyed()) win.close();
   });
-  createInterface({ input: host.stdout }).on("line", (line) => {
-    if (win !== wallpaper || win.isDestroyed()) return;
+  createInterface({ input: host.stdout }).on("line", line => {
+    if (!wallpaperWindows.has(win) || win.isDestroyed()) return;
     if (line === "ready") {
       win.attached = true;
-      fitWallpaperDisplay();
-      publishDesktopState().then(() => win.resolveReady(true), win.rejectReady);
+      fitWallpaperDisplay(win);
+      win.resolveReady(true);
       return;
     }
     if (line === "active 1" || line === "active 0") {
@@ -401,47 +472,50 @@ function attachWallpaper(win) {
       return;
     }
     const [action, rawX, rawY] = line.split(" ");
-    if (!["down", "move", "up", "cancel"].includes(action)) return;
-    win.webContents.send("wallpaper:pointer", {
-      action, x: Number(rawX) / win.deviceBounds.width, y: Number(rawY) / win.deviceBounds.height,
-    });
+    if (!["down", "move", "up", "cancel", "hover", "leave"].includes(action)) return;
+    win.webContents.send("wallpaper:pointer", { action, x: Number(rawX) / win.deviceBounds.width, y: Number(rawY) / win.deviceBounds.height });
   });
 }
 
-let wallpaperToggle;
-function toggleWallpaper() {
-  wallpaperToggle ??= changeWallpaper().finally(() => { wallpaperToggle = null; });
-  return wallpaperToggle;
+function selectedWallpaper() {
+  return wallpapers.get(wallpaperDisplay().id);
 }
 
-async function changeWallpaper() {
-  if (wallpaper) {
-    const current = wallpaper;
-    await new Promise(resolve => {
-      current.once("closed", resolve);
-      current.close();
-    });
-    await desktopUpdates;
-    if (!wallpaper) manager?.webContents.send("wallpaper:result", false);
-    return false;
-  }
-  if (!(await panelState(ownPort)).role) throw new Error("请先导入一个模型");
-  const applied = await showWallpaper();
-  if (wallpaper?.attached) manager?.webContents.send("wallpaper:result", true);
-  return applied;
+function changeWallpaper(apply, layers, displayId) {
+  const display = displayId === undefined ? wallpaperDisplay() :
+    screen.getAllDisplays().find(item => item.id === displayId);
+  if (!display) return Promise.reject(new Error("显示器已断开"));
+  apply ??= !wallpapers.has(display.id);
+  if (wallpaperOperations.has(display.id)) return wallpaperOperations.get(display.id);
+  const operation = (async () => {
+    if (apply) await showWallpaper(display, layers);
+    else if (wallpapers.has(display.id)) {
+      const win = wallpapers.get(display.id);
+      await new Promise(resolve => { win.once("closed", resolve); win.close(); });
+      await desktopUpdates;
+    }
+    manager?.webContents.send("wallpaper:result", apply);
+    return apply;
+  })().finally(() => wallpaperOperations.delete(display.id));
+  wallpaperOperations.set(display.id, operation);
+  return operation;
 }
 
 async function togglePet() {
   if (pet) pet.close();
-  else if ((await panelState(ownPort)).role) showPet();
-  else showManager();
+  else {
+    const state = await panelState(ownPort);
+    if (state.role) showPet(state);
+    else showManager();
+  }
   return Boolean(pet && !pet.isDestroyed());
 }
 
 let desktopUpdates = Promise.resolve();
 function publishDesktopState() {
   const state = { pet: Boolean(pet), petVisible: Boolean(pet?.nativeVisible),
-    wallpaper: Boolean(wallpaper?.attached), wallpaperActive: Boolean(wallpaper?.desktopActive) };
+    wallpaper: wallpapers.size > 0, wallpaperActive: [...wallpapers.values()].some(win => win.desktopActive),
+    wallpaperDisplays: [...wallpapers.keys()] };
   desktopUpdates = desktopUpdates.catch(() => {}).then(async () => {
     if (quitting) return;
     const response = await fetch(base(ownPort) + "/api/desktop-state", {
@@ -451,6 +525,9 @@ function publishDesktopState() {
     });
     if (!response.ok) throw new Error("桌面状态更新失败");
   });
+  for (const win of wallpapers.values()) {
+    void backendCommand("desktop-state", { wallpaper: true, wallpaperActive: Boolean(win.desktopActive) }, win.wallpaperSession.port, 2000).catch(() => {});
+  }
   desktopUpdates.catch(console.error);
   return desktopUpdates;
 }
@@ -469,7 +546,90 @@ async function importRole(file) {
   if (!response.ok) throw new Error(result.error || "无法导入角色包");
 }
 
+const workshop = createWorkshop(path.join(profile, "workshop"), importRole);
+
+function orderedDisplays() {
+  const primary = screen.getPrimaryDisplay().id;
+  return [...screen.getAllDisplays()].sort((left, right) => Number(right.id === primary) - Number(left.id === primary));
+}
+
+async function configureExApi(enabled) {
+  const settings = { displays: orderedDisplays().map(display => display.id) };
+  if (typeof enabled === "boolean") settings.enabled = enabled;
+  return backendCommand("exapi-config", settings);
+}
+
 function installHandlers() {
+  function isManager(event) {
+    return event.sender === manager?.webContents && event.senderFrame === event.sender.mainFrame
+      && event.senderFrame?.url === base(ownPort) + "/";
+  }
+  ipcMain.handle("exapi:configure", async (event, enabled) => {
+    if (!isManager(event)) return null;
+    const result = await configureExApi(enabled);
+    if (typeof enabled === "boolean") {
+      preferences.exapiEnabled = enabled;
+      save();
+    }
+    return result;
+  });
+  ipcMain.handle("exapi:position", (event, x, y) => {
+    if (event.sender !== pet?.webContents || !petScene || !Number.isSafeInteger(x) || !Number.isSafeInteger(y)) return false;
+    const display = petScene.display;
+    petScene.x = display.bounds.x + x / display.scaleFactor;
+    petScene.y = display.bounds.y + display.bounds.height - y / display.scaleFactor;
+    fitPetSurface();
+    scheduleBoundsSave();
+    return true;
+  });
+  ipcMain.handle("workshop:catalog", event => isManager(event) ? workshop.catalog() : null);
+  ipcMain.handle("workshop:detail", (event, key) => {
+    if (!isManager(event) || typeof key !== "string") return;
+    const model = workshop.model(key);
+    if (model) return shell.openExternal(model.detail);
+  });
+  ipcMain.handle("workshop:install", async (event, key) => {
+    if (!isManager(event) || typeof key !== "string") return false;
+    const sender = event.sender;
+    const installed = await workshop.install(key, (received, total, importing) => {
+      if (!sender.isDestroyed()) sender.send("workshop:progress", { key, received, total, importing });
+    });
+    preferences.package = installed;
+    save();
+    return true;
+  });
+  ipcMain.handle("wallpaper:display", (event, id) => {
+    if (!isManager(event)) return null;
+    const displays = screen.getAllDisplays();
+    const primary = screen.getPrimaryDisplay().id;
+    if (id === "primary" || Number.isSafeInteger(id) && displays.some(display => display.id === id)) {
+      preferences.wallpaperDisplay = id === "primary" ? undefined : id;
+      save();
+    }
+    return {
+      active: Boolean(selectedWallpaper()),
+      displayId: wallpaperDisplay().id,
+      selected: displays.some(display => display.id === preferences.wallpaperDisplay) ? preferences.wallpaperDisplay : "primary",
+      displays: displays.map((display, index) => ({
+        id: display.id, label: display.label || `显示器 ${index + 1}`,
+        width: display.size.width, height: display.size.height, primary: display.id === primary,
+      })),
+    };
+  });
+  ipcMain.handle("workshop:export", async (event, includeConfig, format) => {
+    if (event.sender !== manager?.webContents || event.senderFrame !== event.sender.mainFrame || typeof includeConfig !== "boolean"
+        || !["wpk", "lpk"].includes(format)) return false;
+    const filters = [{ name: `ViewerEX ${format.toUpperCase()}`, extensions: [format] }];
+    const result = await dialog.showSaveDialog(manager, { title: "导出角色包", defaultPath: `role-${includeConfig ? "LuvPet" : "base"}.${format}`, filters });
+    if (result.canceled) return false;
+    const response = await fetch(base(ownPort) + "/api/workshop-export", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Studio-Request": "1", Authorization: `Bearer ${roleImportToken}` },
+      body: JSON.stringify({ target: result.filePath, includeConfig }),
+    });
+    const saved = await response.json();
+    if (!response.ok) throw new Error(saved.error || "导出工坊包失败");
+    return saved.saved;
+  });
   ipcMain.on("manager:fullscreen", (event, active) => {
     if (event.sender === manager?.webContents && typeof active === "boolean") manager.setFullScreen(active);
   });
@@ -482,27 +642,63 @@ function installHandlers() {
     }
     return preferences.layer;
   });
+  ipcMain.handle("pet:attach", async (event, id) => {
+    if (!isManager(event)) return null;
+    const targets = await availableWindows();
+    if (typeof id === "string") {
+      const target = targets.find(item => item.id === id);
+      if (!target) throw new Error("所选窗口已关闭");
+      attachedWindow = target;
+      preferences.layer = "window";
+      applyPetLayer();
+      const state = await panelState(ownPort);
+      if (state.role && !pet) showPet(state);
+    }
+    return { targets, attached: preferences.layer === "window" ? attachedWindow : null };
+  });
+  ipcMain.handle("tray:float", (event, enabled) => {
+    if (!isManager(event)) return false;
+    if (typeof enabled === "boolean") {
+      preferences.quickButton = enabled;
+      setQuickButton(enabled);
+      save();
+    }
+    return Boolean(preferences.quickButton);
+  });
+  let cpuBaseline;
+  ipcMain.handle("desktop:metrics", event => {
+    if (!isManager(event) && ![...wallpaperWindows].some(win => event.sender === win.webContents)) return null;
+    const cpu = os.cpus().reduce((sum, { times }) => ({ idle: sum.idle + times.idle,
+      total: sum.total + Object.values(times).reduce((total, time) => total + time, 0) }), { idle: 0, total: 0 });
+    if (cpuBaseline && cpu.total === cpuBaseline.total) return cpuBaseline.result;
+    const usage = cpuBaseline ? 1 - (cpu.idle - cpuBaseline.idle) / (cpu.total - cpuBaseline.total) : 1 - cpu.idle / cpu.total;
+    const result = { cpu: Math.round(100 * usage), memory: Math.round(100 * (1 - os.freemem() / os.totalmem())) };
+    cpuBaseline = { ...cpu, result };
+    return result;
+  });
+  ipcMain.on("tray:open-from-float", event => {
+    if (event.sender === quickButton?.webContents) showTrayMenu(quickButton.getBounds());
+  });
   ipcMain.on("desktop:stop", (event) => {
     if (event.sender === pet?.webContents) pet.close();
-    if (event.sender === wallpaper?.webContents) void toggleWallpaper().catch(error => {
-      dialog.showErrorBox(appName, error.message);
-    });
+    for (const win of wallpaperWindows) if (event.sender === win.webContents) { win.close(); break; }
   });
   ipcMain.handle("pet:toggle", (event) => event.sender === manager?.webContents && togglePet());
-  ipcMain.handle("wallpaper:toggle", (event) => event.sender === manager?.webContents && toggleWallpaper());
-  ipcMain.handle("theme:get", (event) => [manager, pet, wallpaper].some(win => win?.webContents === event.sender)
+  ipcMain.handle("wallpaper:toggle", (event, displayId) => isManager(event) && changeWallpaper(undefined, undefined, displayId));
+  ipcMain.handle("wallpaper:apply", (event, layers, displayId) => isManager(event) && changeWallpaper(true, layers, displayId));
+  ipcMain.handle("theme:get", (event) => [manager, pet, ...wallpaperWindows].some(win => win?.webContents === event.sender)
     ? preferences.theme : undefined);
   ipcMain.on("theme:set", (event, theme) => {
     if (event.sender !== manager?.webContents || typeof theme !== "string" || !/^[a-z]{3,12}$/.test(theme)) return;
     preferences.theme = theme;
     save();
-    for (const win of [manager, pet, wallpaper]) {
+    for (const win of [manager, pet, ...wallpaperWindows]) {
       if (win && !win.isDestroyed()) win.webContents.send("theme:changed", theme);
     }
   });
   ipcMain.on("wallpaper:first-frame", (event) => {
-    if (event.sender !== wallpaper?.webContents || event.senderFrame?.url !== base(ownPort) + "/?wallpaper=1") return;
-    attachWallpaper(wallpaper);
+    const win = [...wallpaperWindows].find(item => item.webContents === event.sender);
+    if (win && event.senderFrame?.url === base(win.wallpaperSession.port) + "/?wallpaper=1") attachWallpaper(win);
   });
   ipcMain.handle("manager:capture", async (event, rect) => {
     if (event.sender !== manager?.webContents || !rect ||
@@ -518,19 +714,19 @@ function installHandlers() {
       title: "选择模型",
       properties: ["openFile"],
       filters: [
-        { name: "角色包和模型", extensions: ["zip", "json", "lpk", "wpk"] },
-        { name: "BandoriLove 单角色发行 ZIP", extensions: ["zip"] },
+        { name: "角色包和模型", extensions: ["json", "lpk", "wpk"] },
         { name: "Live2D 模型 JSON", extensions: ["json"] },
         { name: "Live2D 模型包", extensions: ["lpk", "wpk"] },
       ],
     });
     if (canceled) return false;
     const [file] = filePaths;
+    if (![".wpk", ".lpk", ".json"].includes(path.extname(file).toLowerCase())) throw new Error("请选择 WPK、LPK 或模型 JSON");
     await importRole(file);
     return true;
   });
   ipcMain.on("pet:panel", (event) => {
-    if (event.sender === pet?.webContents || event.sender === wallpaper?.webContents) showManager();
+    if (event.sender === pet?.webContents || [...wallpaperWindows].some(win => win.webContents === event.sender)) showManager();
   });
   ipcMain.on("pet:first-frame", (event) => {
     if (event.sender === pet?.webContents && event.senderFrame?.url === base(ownPort) + "/?pet=1") void revealPet();
@@ -563,26 +759,38 @@ function installHandlers() {
   ipcMain.on("pet:pinch", (event, height) => {
     if (event.sender === pet?.webContents && Number.isFinite(height)) setPetHeight(height, false);
   });
+  function resetPetPlacement() {
+    const area = petScene.display.workArea;
+    const bounds = defaultPetBounds(area);
+    petScene.height = Math.min(maximumPetHeight(area), bounds.height);
+    petScene.x = bounds.x + bounds.width / 2;
+    petScene.y = bounds.y + bounds.height;
+    petScene.rotation = 0;
+    fitPetSurface();
+  }
   ipcMain.on("pet:transform", (event, rotation, reset) => {
     if (event.sender !== pet?.webContents || !petScene || !Number.isFinite(rotation)) return;
     finishPetDrag();
-    petScene.rotation = reset === true ? 0 : rotation % 360;
-    if (reset === true) {
-      const area = petScene.display.workArea;
-      const bounds = defaultPetBounds(area);
-      petScene.height = Math.min(maximumPetHeight(area), bounds.height);
-      petScene.x = bounds.x + bounds.width / 2;
-      petScene.y = bounds.y + bounds.height;
-      fitPetSurface();
-    } else sendPetFrame();
+    if (reset === true) resetPetPlacement();
+    else { petScene.rotation = rotation % 360; sendPetFrame(); }
     scheduleBoundsSave();
+  });
+  ipcMain.handle("pet:placement-model", (event, model) => {
+    if (event.sender !== pet?.webContents || !petScene || typeof model !== "string" || !model || model.length > 128) return null;
+    if (preferences.placementModel !== model) {
+      finishPetDrag();
+      preferences.placementModel = model;
+      resetPetPlacement();
+      savePetBounds();
+    }
+    return petFrame();
   });
   ipcMain.handle("pet:frame", (event) => event.sender === pet?.webContents && petScene ? petFrame() : null);
   ipcMain.handle("tray:state", (event) => {
     if (event.sender !== trayMenu?.webContents) return null;
     return {
       layer: preferences.layer,
-      wallpaper: Boolean(wallpaper?.attached),
+      wallpaper: Boolean(selectedWallpaper()),
       size: petScene ? {
         min: Math.ceil(180 / defaultPetHeight * 100),
         max: Math.floor(maximumPetHeight(petScene.display.workArea) / defaultPetHeight * 100),
@@ -607,7 +815,7 @@ function installHandlers() {
         togglePet().catch(error => dialog.showErrorBox(appName, error.message));
         break;
       case "toggle-wallpaper":
-        toggleWallpaper().catch(error => dialog.showErrorBox(appName, error.message));
+        changeWallpaper().catch(error => dialog.showErrorBox(appName, error.message));
         break;
       case "top":
       case "bottom":
@@ -648,7 +856,8 @@ async function start() {
   if (!ownPort) throw new Error("本地控制台未启动");
   installHandlers();
   const updateDesktopDisplays = () => {
-    fitWallpaperDisplay();
+    for (const win of wallpaperWindows) fitWallpaperDisplay(win);
+    void configureExApi().catch(console.error);
     if (!petScene) return;
     usePetDisplay(screen.getDisplayMatching(petBounds()));
     fitPetSurface();
@@ -661,6 +870,7 @@ async function start() {
   tray.setToolTip(appName);
   tray.on("right-click", (_event, bounds) => showTrayMenu(bounds));
   tray.on("click", () => { trayMenu?.close(); showManager(); });
+  if (preferences.quickButton) setQuickButton(true);
   try {
     const response = await fetch(base(ownPort) + "/api/model-restore", {
       method: "POST", headers: { "X-Studio-Request": "1", Authorization: `Bearer ${roleImportToken}` },
@@ -669,6 +879,7 @@ async function start() {
   } catch { /* Model history remains available when its original file has moved. */ }
   if (preferences.package) { delete preferences.package; save(); }
   showManager();
+  await configureExApi(Boolean(preferences.exapiEnabled)).catch(console.error);
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -679,7 +890,7 @@ else {
     if (quitting) return;
     event.preventDefault();
     quitting = true;
-    wallpaper?.close();
+    for (const win of wallpaperWindows) win.close();
     pet?.close();
     if (!ownPort) { backend?.kill(); app.quit(); return; }
     fetch(base(ownPort) + "/api/exit", {

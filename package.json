@@ -1,8 +1,8 @@
 {
-  "name": "bandorilove-desktop-pet",
-  "productName": "LovePet",
-  "version": "1.0.0",
-  "description": "LovePet Live2D desktop pets and dynamic wallpapers for Windows",
+  "name": "luvpet",
+  "productName": "LuvPet",
+  "version": "1.0.1",
+  "description": "LuvPet Live2D desktop pets and dynamic wallpapers for Windows",
   "main": "desktop/main.cjs",
   "scripts": { "start": "electron ." }
 }

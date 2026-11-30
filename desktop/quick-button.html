@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>LuvPet 快捷控制</title>
+<style>
+html, body { margin:0; width:100%; height:100%; background:transparent; }
+body { display:grid; place-items:center; -webkit-app-region:drag; }
+button { -webkit-app-region:no-drag; width:40px; height:40px; border-radius:14px; border:1px solid #c387a2;
+  color:#a34f74; background:#fff5fa; font:700 22px system-ui,sans-serif; cursor:pointer; box-shadow:0 2px 7px #5120372b; }
+sup { font-size:10px; }
+</style>
+<button type="button" aria-label="打开快捷控制" title="打开快捷控制">b<sup>✦</sup></button>
+<script>document.querySelector('button').onclick = () => window.petTray.openFromFloat();</script>
+</html>

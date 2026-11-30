@@ -29,7 +29,7 @@ internal static class WallpaperHost
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message,
         IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
     private static IntPtr progman, icons;
-    private static bool stopping, lastDown, tracking, active;
+    private static bool stopping, lastDown, tracking, active, pointerInside;
     private static POINT previous;
 
     private static IntPtr Attach(IntPtr window, int x, int y, int width, int height)
@@ -132,7 +132,12 @@ internal static class WallpaperHost
             else if (tracking && !inside) { tracking = false; action = "cancel"; }
             else if (tracking && !down) { tracking = false; action = IsDesktopIcon(point) ? "cancel" : "up"; }
             else if (tracking && (point.X != previous.X || point.Y != previous.Y)) action = "move";
+            if (!inside && pointerInside)
+                Console.WriteLine("leave {0} {1}", point.X - bounds.Left, point.Y - bounds.Top);
+            if (action == null && inside && (!pointerInside || point.X != previous.X || point.Y != previous.Y))
+                action = "hover";
             if (action != null) Console.WriteLine("{0} {1} {2}", action, point.X - bounds.Left, point.Y - bounds.Top);
+            pointerInside = inside;
             previous = point;
         }
         lastDown = down;
